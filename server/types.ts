@@ -1,0 +1,511 @@
+export type UserRole = 'admin' | 'member';
+export type AuthSource = 'local' | 'oidc' | 'saml';
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  authSource: AuthSource;
+  ssoSubject?: string;
+  active: boolean;
+  canShare: boolean;
+  passwordHash: string | null;
+  webdavTokenHash: string;
+  webdavTokenEnc: string;
+  kdbxPasswordEnc: string;
+  kdbxPasswordRotatedAt: string;
+  webdavTokenRotatedAt: string;
+  groupIds: string[];
+  vaultSizeBytes: number;
+  vaultEtag: string;
+  vaultUpdatedAt: string;
+  lastWebDavSyncAt: string | null;
+  createdAt: string;
+}
+
+export interface PublicUser {
+  id: string;
+  username: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  authSource: AuthSource;
+  active: boolean;
+  canShare: boolean;
+  effectiveCanShare: boolean;
+  groupIds: string[];
+  vaultSizeBytes: number;
+  vaultEtag: string;
+  vaultUpdatedAt: string;
+  lastWebDavSyncAt: string | null;
+  kdbxPasswordRotatedAt: string;
+  createdAt: string;
+}
+
+export interface GroupRecord {
+  id: string;
+  name: string;
+  description: string;
+  ssoGroupClaimValue: string;
+  canShare: boolean;
+  createdAt: string;
+}
+
+export interface PublicGroup {
+  id: string;
+  name: string;
+  description: string;
+  ssoGroupClaimValue: string;
+  canShare: boolean;
+  memberIds: string[];
+  createdAt: string;
+}
+
+export interface SsoConfig {
+  enabled: boolean;
+  protocol: 'oidc' | 'saml';
+  providerName: string;
+  issuerUrl: string;
+  clientId: string;
+  scopes: string;
+  groupClaim: string;
+  adminGroupValue: string;
+  autoProvisionUsers: boolean;
+  allowLocalFallback: boolean;
+  demoIdpEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface VaultPolicyConfig {
+  kdfProfile: 'standard' | 'balanced' | 'high';
+  cipher: 'aes256' | 'chacha20';
+  autoPasswordLength: 24 | 32 | 40;
+  webdavEnabled: boolean;
+  webdavRequireAppToken: boolean;
+}
+
+export interface VaultFolderDto {
+  id: string;
+  name: string;
+  entryCount: number;
+  isRoot: boolean;
+}
+
+export interface VaultCustomField {
+  key: string;
+  value: string;
+  protected: boolean;
+}
+
+export interface VaultAttachmentDto {
+  name: string;
+  sizeBytes: number;
+  isProtected: boolean;
+  isSshPrivateKey: boolean;
+  isSshPublicKey: boolean;
+  isKeeAgentSettings: boolean;
+  textPreview?: string;
+}
+
+export interface VaultSshKeyDto {
+  enabled: boolean;
+  attachmentName: string;
+  publicKey: string;
+  fingerprint: string;
+  addAtOpen: boolean;
+  removeAtClose: boolean;
+  confirmUse: boolean;
+  privateKeyPreview?: string;
+}
+
+export interface VaultPasskeyDto {
+  enabled: boolean;
+  relyingParty: string;
+  username: string;
+  credentialId: string;
+  userHandle: string;
+  privateKeyPem: string;
+  origin?: string;
+  backupEligible: boolean;
+  backupState: boolean;
+}
+
+export interface VaultAutoTypeItem {
+  window: string;
+  keystrokeSequence: string;
+}
+
+export interface VaultAutoTypeDto {
+  enabled: boolean;
+  defaultSequence: string;
+  items: VaultAutoTypeItem[];
+}
+
+export interface VaultHistoryItemDto {
+  modifiedAt: string;
+  title: string;
+  username: string;
+}
+
+export interface VaultEntryDto {
+  id: string;
+  folderId: string;
+  folderName: string;
+  title: string;
+  username: string;
+  password: string;
+  url: string;
+  notes: string;
+  totpSecret: string;
+  tags: string[];
+  customFields: VaultCustomField[];
+  attachments: VaultAttachmentDto[];
+  sshKey: VaultSshKeyDto | null;
+  passkey: VaultPasskeyDto | null;
+  expires: boolean;
+  expiryTime: string | null;
+  autoType: VaultAutoTypeDto;
+  overrideUrl: string;
+  historyCount: number;
+  history: VaultHistoryItemDto[];
+  customDataCount: number;
+  isFavorite: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VaultHeaderInfo {
+  formatVersion: string;
+  kdf: string;
+  cipher: string;
+  compression: string;
+  fileSizeBytes: number;
+  etag: string;
+  modifiedAt: string;
+  entryCount: number;
+  folderCount: number;
+}
+
+export interface VaultPayload {
+  meta: VaultHeaderInfo;
+  folders: VaultFolderDto[];
+  entries: VaultEntryDto[];
+}
+
+export interface SessionRecord {
+  token: string;
+  userId: string;
+  createdAt: number;
+  expiresAt: number;
+  authMethod: 'local' | 'sso';
+}
+
+export interface WebDavLockRecord {
+  token: string;
+  username: string;
+  owner: string;
+  expiresAt: number;
+}
+
+export type DatabaseEngine = 'sqlite' | 'mariadb';
+
+export interface MariaDbConfigInput {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+  ssl: boolean;
+}
+
+export interface DatabaseMigrationLogEntry {
+  id: string;
+  sourceEngine: DatabaseEngine;
+  targetEngine: DatabaseEngine;
+  usersMigrated: number;
+  groupsMigrated: number;
+  membershipsMigrated: number;
+  settingsMigrated: number;
+  status: 'completed' | 'failed';
+  summary: string;
+  migratedAt: string;
+}
+
+export interface DatabaseStatusDto {
+  activeEngine: DatabaseEngine;
+  sqlitePath: string;
+  sqliteFileSizeBytes: number;
+  sqliteJournalMode: string;
+  mariadbConfigured: boolean;
+  mariadbHost: string;
+  mariadbPort: number;
+  mariadbDatabase: string;
+  mariadbUser: string;
+  mariadbSsl: boolean;
+  mariadbHasPassword: boolean;
+  serverVersion: string;
+  schemaVersion: number;
+  tableCounts: {
+    users: number;
+    groups: number;
+    memberships: number;
+    settings: number;
+    shares: number;
+  };
+  migrations: DatabaseMigrationLogEntry[];
+}
+
+export type ShareItemType = 'entry' | 'folder';
+export type ShareTargetType = 'user' | 'group';
+
+export interface ShareFieldOptions {
+  includeNotes: boolean;
+  includeTotp: boolean;
+  includeCustomFields: boolean;
+  selectedCustomFieldKeys?: string[];
+  includeAttachments: boolean;
+  selectedAttachmentNames?: string[];
+  includeSshKey: boolean;
+  includePasskey: boolean;
+  includeMeta: boolean;
+}
+
+export const DEFAULT_SHARE_FIELDS: ShareFieldOptions = {
+  includeNotes: false,
+  includeTotp: false,
+  includeCustomFields: false,
+  includeAttachments: false,
+  includeSshKey: false,
+  includePasskey: false,
+  includeMeta: false,
+};
+
+export function normalizeShareFieldOptions(raw?: unknown): ShareFieldOptions {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_SHARE_FIELDS };
+  }
+  const obj = raw as Record<string, unknown>;
+  const includeCustomFields = Boolean(obj.includeCustomFields);
+  const includeAttachments = Boolean(obj.includeAttachments);
+
+  const selectedCustomFieldKeys =
+    includeCustomFields && Array.isArray(obj.selectedCustomFieldKeys)
+      ? Array.from(
+          new Set(
+            obj.selectedCustomFieldKeys
+              .map((k) => String(k || '').trim())
+              .filter((k) => k.length > 0 && k.length <= 128)
+          )
+        )
+      : undefined;
+
+  const selectedAttachmentNames =
+    includeAttachments && Array.isArray(obj.selectedAttachmentNames)
+      ? Array.from(
+          new Set(
+            obj.selectedAttachmentNames
+              .map((n) => String(n || '').trim())
+              .filter((n) => n.length > 0 && n.length <= 160)
+          )
+        )
+      : undefined;
+
+  return {
+    includeNotes: Boolean(obj.includeNotes),
+    includeTotp: Boolean(obj.includeTotp),
+    includeCustomFields,
+    ...(selectedCustomFieldKeys !== undefined ? { selectedCustomFieldKeys } : {}),
+    includeAttachments,
+    ...(selectedAttachmentNames !== undefined ? { selectedAttachmentNames } : {}),
+    includeSshKey: Boolean(obj.includeSshKey),
+    includePasskey: Boolean(obj.includePasskey),
+    includeMeta: Boolean(obj.includeMeta),
+  };
+}
+
+export interface VaultShareRecord {
+  id: string;
+  ownerUserId: string;
+  itemType: ShareItemType;
+  sourceItemId: string;
+  sourceLabel: string;
+  targetType: ShareTargetType;
+  targetId: string;
+  note: string;
+  sharedFields: ShareFieldOptions;
+  createdAt: string;
+}
+
+export interface VaultShareImportRecord {
+  shareId: string;
+  userId: string;
+  importCount: number;
+  lastImportedAt: string;
+}
+
+export interface IncomingShareDto {
+  id: string;
+  ownerUserId: string;
+  ownerUsername: string;
+  ownerDisplayName: string;
+  itemType: ShareItemType;
+  sourceItemId: string;
+  sourceLabel: string;
+  targetType: ShareTargetType;
+  targetId: string;
+  targetName: string;
+  note: string;
+  sharedFields: ShareFieldOptions;
+  createdAt: string;
+  sourceAvailable: boolean;
+  importCount: number;
+  lastImportedAt: string | null;
+  entries: VaultEntryDto[];
+}
+
+export interface OutgoingShareDto {
+  id: string;
+  itemType: ShareItemType;
+  sourceItemId: string;
+  sourceLabel: string;
+  targetType: ShareTargetType;
+  targetId: string;
+  targetName: string;
+  note: string;
+  sharedFields: ShareFieldOptions;
+  createdAt: string;
+  totalImports: number;
+}
+
+export interface ShareDirectoryDto {
+  users: Array<{ id: string; username: string; displayName: string }>;
+  groups: Array<{ id: string; name: string; memberCount: number }>;
+}
+
+export type ImportFormatHint =
+  | 'auto'
+  | 'kdbx'
+  | 'bitwarden_json'
+  | 'bitwarden_csv'
+  | 'onepassword_csv'
+  | 'keepass_csv'
+  | 'browser_csv'
+  | 'lastpass_csv'
+  | 'generic_csv';
+
+export type ImportFolderMode = 'preserve' | 'single';
+export type ImportDuplicateMode = 'skip' | 'import_all';
+
+export interface ImportedEntryInput {
+  folder: string;
+  title: string;
+  username: string;
+  password: string;
+  url: string;
+  notes: string;
+  totpSecret: string;
+  tags: string[];
+  customFields: VaultCustomField[];
+  passkey?: VaultPasskeyDto | null;
+  isFavorite?: boolean;
+  expires?: boolean;
+  expiryTime?: string | null;
+}
+
+export interface VaultImportPreviewItemDto {
+  title: string;
+  username: string;
+  url: string;
+  folder: string;
+  hasPassword: boolean;
+  hasTotp: boolean;
+  customFieldCount: number;
+  attachmentCount: number;
+  hasSshKey: boolean;
+  hasPasskey: boolean;
+  isDuplicate: boolean;
+}
+
+export interface VaultImportPreviewDto {
+  detectedFormat: string;
+  detectedFormatLabel: string;
+  totalEntries: number;
+  duplicateCount: number;
+  newEntriesCount: number;
+  folderCount: number;
+  folders: string[];
+  totpCount: number;
+  customFieldEntryCount: number;
+  attachmentCount: number;
+  sshKeyCount: number;
+  passkeyCount: number;
+  warnings: string[];
+  sampleEntries: VaultImportPreviewItemDto[];
+}
+
+export interface VaultImportResultDto {
+  detectedFormat: string;
+  detectedFormatLabel: string;
+  importedCount: number;
+  skippedDuplicates: number;
+  createdFolders: string[];
+  warnings: string[];
+  vault: VaultPayload;
+}
+
+export interface RevokeShareEntryPlanDto {
+  entryId: string;
+  title: string;
+  username: string;
+  url: string;
+  hasSharedPassword: boolean;
+  hasSharedTotp: boolean;
+  sharedProtectedCustomFields: Array<{ key: string }>;
+  hasSharedSshKey: boolean;
+  sshAttachmentName?: string;
+  hasSharedPasskey: boolean;
+  passkeyRelyingParty?: string;
+  passkeyUsername?: string;
+  sharedProtectedAttachments: Array<{ name: string; sizeBytes: number }>;
+  protectedItemCount: number;
+}
+
+export interface RevokeSharePlanDto {
+  share: OutgoingShareDto;
+  sourceAvailable: boolean;
+  totalProtectedItems: number;
+  entries: RevokeShareEntryPlanDto[];
+}
+
+export interface RevokeShareEntryRotationInput {
+  entryId: string;
+  newPassword?: string;
+  newTotpSecret?: string;
+  clearTotp?: boolean;
+  customFields?: Array<{ key: string; newValue: string }>;
+  newSshKey?: {
+    attachmentName: string;
+    privateKeyPem: string;
+    publicKey: string;
+  };
+  newPasskey?: VaultPasskeyDto;
+  replaceAttachments?: Array<{
+    name: string;
+    newName?: string;
+    contentBase64: string;
+  }>;
+  removeAttachmentNames?: string[];
+}
+
+export interface RevokeShareResultDto {
+  revoked: boolean;
+  skipped: boolean;
+  rotatedItemsCount: number;
+  rotatedEntriesCount: number;
+  vault?: VaultPayload;
+}
+
+
+

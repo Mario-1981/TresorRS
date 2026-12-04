@@ -1,0 +1,506 @@
+import type {
+  AuthStatusResponse,
+  BootstrapResponse,
+  DatabaseEngine,
+  DatabaseMigrationReport,
+  DatabaseStatusDto,
+  DatabaseTestResult,
+  GeneratedSshKeyResponse,
+  ImportDuplicateMode,
+  ImportFolderMode,
+  ImportFormatHint,
+  InitialGroupInput,
+  MariaDbConfigInput,
+  OutgoingShare,
+  PublicGroup,
+  PublicUser,
+  RevokeShareEntryRotationPayload,
+  RevokeSharePlan,
+  RevokeShareResult,
+  RustSourceFile,
+  ShareDirectory,
+  ShareFieldOptions,
+  ShareImportResponse,
+  ShareItemType,
+  SharesResponse,
+  ShareTargetType,
+  SsoConfig,
+  VaultCredentialsResponse,
+  VaultEntryUpsertPayload,
+  VaultImportPreview,
+  VaultImportResult,
+  VaultPasskey,
+  VaultPayload,
+  VaultPolicyConfig,
+  WebDavSelfTestResponse,
+} from './types';
+
+// Session token is held strictly in JS memory (never localStorage/sessionStorage)
+let sessionToken: string | null = null;
+
+export function setAuthToken(token: string | null): void {
+  sessionToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return sessionToken;
+}
+
+async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (sessionToken) {
+    headers.set('Authorization', `Bearer ${sessionToken}`);
+  }
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(path, { ...options, headers });
+  if (!res.ok) {
+    let message = `Anfrage fehlgeschlagen (${res.status})`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) message = data.error;
+    } catch {
+      // keep fallback
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getAuthStatus: () => apiRequest<AuthStatusResponse>('/api/auth/status'),
+
+  bootstrapAdmin: (payload: {
+    username: string;
+    email: string;
+    displayName: string;
+    password: string;
+    seedDemoData: boolean;
+    vaultPolicy?: Partial<VaultPolicyConfig>;
+    initialGroups?: InitialGroupInput[];
+    ssoConfig?: Partial<SsoConfig>;
+  }) =>
+    apiRequest<BootstrapResponse>('/api/auth/bootstrap', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  login: (identifier: string, password: string) =>
+    apiRequest<{ token: string; user: PublicUser }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ identifier, password }),
+    }),
+
+  simulateSsoLogin: (payload: {
+    email: string;
+    displayName: string;
+    preferredUsername?: string;
+    groups: string[];
+  }) =>
+    apiRequest<{ token: string; user: PublicUser; provisioned: boolean }>('/api/sso/simulate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  getMe: () => apiRequest<{ user: PublicUser; groups: PublicGroup[] }>('/api/auth/me'),
+
+  // Vault
+  getVault: () => apiRequest<VaultPayload>('/api/vault'),
+
+  createEntry: (payload: VaultEntryUpsertPayload) =>
+    apiRequest<{ entryId: string; vault: VaultPayload }>('/api/vault/entries', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateEntry: (entryId: string, payload: VaultEntryUpsertPayload) =>
+    apiRequest<{ entryId: string; vault: VaultPayload }>(`/api/vault/entries/${encodeURIComponent(entryId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteEntry: (entryId: string) =>
+    apiRequest<{ vault: VaultPayload }>(`/api/vault/entries/${encodeURIComponent(entryId)}`, {
+      method: 'DELETE',
+    }),
+
+  uploadAttachment: (
+    entryId: string,
+    payload: { name: string; contentBase64: string; protected?: boolean }
+  ) =>
+    apiRequest<{ attachmentName: string; vault: VaultPayload }>(
+      `/api/vault/entries/${encodeURIComponent(entryId)}/attachments`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteAttachment: (entryId: string, filename: string) =>
+    apiRequest<{ vault: VaultPayload }>(
+      `/api/vault/entries/${encodeURIComponent(entryId)}/attachments/${encodeURIComponent(filename)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  async downloadAttachment(entryId: string, filename: string): Promise<void> {
+    const headers = new Headers();
+    if (sessionToken) {
+      headers.set('Authorization', `Bearer ${sessionToken}`);
+    }
+    const res = await fetch(
+      `/api/vault/entries/${encodeURIComponent(entryId)}/attachments/${encodeURIComponent(filename)}`,
+      { headers }
+    );
+    if (!res.ok) {
+      throw new Error('Anhang konnte nicht heruntergeladen werden');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  generateSshKey: (comment?: string) =>
+    apiRequest<GeneratedSshKeyResponse>('/api/vault/generate-ssh-key', {
+      method: 'POST',
+      body: JSON.stringify({ comment }),
+    }),
+
+  generatePasskey: (relyingParty: string, username: string) =>
+    apiRequest<VaultPasskey>('/api/vault/generate-passkey', {
+      method: 'POST',
+      body: JSON.stringify({ relyingParty, username }),
+    }),
+
+  createFolder: (name: string) =>
+    apiRequest<{ folderId: string; vault: VaultPayload }>('/api/vault/folders', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+
+  deleteFolder: (folderId: string) =>
+    apiRequest<{ vault: VaultPayload }>(`/api/vault/folders/${encodeURIComponent(folderId)}`, {
+      method: 'DELETE',
+    }),
+
+  previewVaultImport: (payload: {
+    filename: string;
+    contentBase64: string;
+    formatHint?: ImportFormatHint;
+    kdbxPassword?: string;
+    keyFileBase64?: string;
+  }) =>
+    apiRequest<VaultImportPreview>('/api/vault/import/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  executeVaultImport: (payload: {
+    filename: string;
+    contentBase64: string;
+    formatHint?: ImportFormatHint;
+    kdbxPassword?: string;
+    keyFileBase64?: string;
+    folderMode: ImportFolderMode;
+    targetFolderId?: string;
+    newFolderName?: string;
+    duplicateMode: ImportDuplicateMode;
+  }) =>
+    apiRequest<VaultImportResult>('/api/vault/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getCredentials: () => apiRequest<VaultCredentialsResponse>('/api/vault/credentials'),
+
+  rotateKdbxPassword: () =>
+    apiRequest<{ kdbxPassword: string; kdbxPasswordRotatedAt: string }>('/api/vault/rotate-kdbx-password', {
+      method: 'POST',
+    }),
+
+  rotateWebDavToken: () =>
+    apiRequest<{ webdavToken: string; webdavTokenRotatedAt: string }>('/api/vault/rotate-webdav-token', {
+      method: 'POST',
+    }),
+
+  runWebDavSelfTest: () =>
+    apiRequest<WebDavSelfTestResponse>('/api/vault/webdav-selftest', {
+      method: 'POST',
+    }),
+
+  async downloadKdbx(username: string): Promise<void> {
+    const headers = new Headers();
+    if (sessionToken) {
+      headers.set('Authorization', `Bearer ${sessionToken}`);
+    }
+    const res = await fetch('/api/vault/download', { headers });
+    if (!res.ok) {
+      throw new Error('KDBX4-Datei konnte nicht heruntergeladen werden');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${username}.kdbx`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  // Users
+  getUsers: () => apiRequest<{ users: PublicUser[] }>('/api/users'),
+
+  createUser: (payload: {
+    username: string;
+    email: string;
+    displayName: string;
+    role: 'admin' | 'member';
+    authSource: 'local' | 'oidc' | 'saml';
+    password?: string;
+    canShare?: boolean;
+    groupIds: string[];
+  }) =>
+    apiRequest<{ user: PublicUser }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateUser: (
+    id: string,
+    payload: {
+      displayName?: string;
+      email?: string;
+      role?: 'admin' | 'member';
+      active?: boolean;
+      canShare?: boolean;
+      groupIds?: string[];
+      password?: string;
+    }
+  ) =>
+    apiRequest<{ user: PublicUser }>(`/api/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteUser: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Groups
+  getGroups: () => apiRequest<{ groups: PublicGroup[] }>('/api/groups'),
+
+  createGroup: (payload: {
+    name: string;
+    description: string;
+    ssoGroupClaimValue: string;
+    canShare?: boolean;
+    memberIds: string[];
+  }) =>
+    apiRequest<{ group: PublicGroup }>('/api/groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateGroup: (
+    id: string,
+    payload: {
+      name?: string;
+      description?: string;
+      ssoGroupClaimValue?: string;
+      canShare?: boolean;
+      memberIds?: string[];
+    }
+  ) =>
+    apiRequest<{ group: PublicGroup }>(`/api/groups/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteGroup: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/groups/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Read-only Web Shares & Manual One-Time Import
+  getShareDirectory: () => apiRequest<ShareDirectory>('/api/shares/recipients'),
+
+  getShares: () => apiRequest<SharesResponse>('/api/shares'),
+
+  createShare: (payload: {
+    itemType: ShareItemType;
+    sourceItemId: string;
+    targetType: ShareTargetType;
+    targetId: string;
+    note?: string;
+    sharedFields?: ShareFieldOptions;
+  }) =>
+    apiRequest<{ share: OutgoingShare; updated?: boolean }>('/api/shares', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateShare: (
+    shareId: string,
+    payload: {
+      note?: string;
+      sharedFields?: ShareFieldOptions;
+    }
+  ) =>
+    apiRequest<{ share: OutgoingShare }>(`/api/shares/${encodeURIComponent(shareId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteShare: (shareId: string) =>
+    apiRequest<{ ok: boolean }>(`/api/shares/${encodeURIComponent(shareId)}`, {
+      method: 'DELETE',
+    }),
+
+  getShareRevokePlan: (shareId: string) =>
+    apiRequest<RevokeSharePlan>(`/api/shares/${encodeURIComponent(shareId)}/revoke-plan`),
+
+  revokeShare: (
+    shareId: string,
+    payload: {
+      mode: 'rotate' | 'skip';
+      confirmSkipWarning?: boolean;
+      rotations?: RevokeShareEntryRotationPayload[];
+    }
+  ) =>
+    apiRequest<RevokeShareResult>(`/api/shares/${encodeURIComponent(shareId)}/revoke`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  importShare: (
+    shareId: string,
+    payload: {
+      entryId?: string;
+      targetFolderId?: string;
+      newFolderName?: string;
+    } = {}
+  ) =>
+    apiRequest<ShareImportResponse>(`/api/shares/${encodeURIComponent(shareId)}/import`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  async downloadSharedAttachment(shareId: string, entryId: string, filename: string): Promise<void> {
+    const headers = new Headers();
+    if (sessionToken) {
+      headers.set('Authorization', `Bearer ${sessionToken}`);
+    }
+    const res = await fetch(
+      `/api/shares/${encodeURIComponent(shareId)}/entries/${encodeURIComponent(entryId)}/attachments/${encodeURIComponent(filename)}`,
+      { headers }
+    );
+    if (!res.ok) {
+      throw new Error('Freigegebener Anhang konnte nicht heruntergeladen werden');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  // SSO Config & Rust source
+  getSsoConfig: () =>
+    apiRequest<{
+      config: SsoConfig;
+      oidcClientSecretConfigured: boolean;
+      redirectUri: string;
+      samlAcsUrl: string;
+    }>('/api/sso/config'),
+
+  updateSsoConfig: (patch: Partial<SsoConfig>) =>
+    apiRequest<{ config: SsoConfig }>('/api/sso/config', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  getRustFiles: () => apiRequest<{ files: RustSourceFile[] }>('/api/system/rust-files'),
+
+  getPolicy: () => apiRequest<{ policy: VaultPolicyConfig }>('/api/system/policy'),
+
+  updatePolicy: (patch: Partial<VaultPolicyConfig>) =>
+    apiRequest<{ policy: VaultPolicyConfig }>('/api/system/policy', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  // Database Engine & Migration (Admin)
+  getDatabaseStatus: () => apiRequest<DatabaseStatusDto>('/api/database/status'),
+
+  testDatabaseConnection: (payload: {
+    engine: DatabaseEngine;
+    mariadb?: Partial<MariaDbConfigInput>;
+    sqlitePath?: string;
+  }) =>
+    apiRequest<DatabaseTestResult>('/api/database/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  migrateDatabase: (payload: {
+    targetEngine: DatabaseEngine;
+    mariadb?: Partial<MariaDbConfigInput>;
+    sqlitePath?: string;
+    switchActive?: boolean;
+  }) =>
+    apiRequest<{ report: DatabaseMigrationReport; status: DatabaseStatusDto }>('/api/database/migrate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  async downloadSqlMigration(targetEngine: DatabaseEngine): Promise<void> {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (sessionToken) {
+      headers.set('Authorization', `Bearer ${sessionToken}`);
+    }
+    const res = await fetch('/api/database/export-sql', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetEngine }),
+    });
+    if (!res.ok) {
+      let message = 'SQL-Export fehlgeschlagen';
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data.error) message = data.error;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(message);
+    }
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/);
+    const filename = match?.[1] || `tresor-rs-migration-${targetEngine}.sql`;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+};

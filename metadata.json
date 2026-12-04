@@ -1,0 +1,6 @@
+{
+  "name": "TresorRS",
+  "description": "Webbasierter KDBX4-Passwortmanager mit automatischer Passwortgenerierung, WebDAV-Freigabe für KeePass-Clients, Benutzer- & Gruppenverwaltung sowie SSO-Unterstützung.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
