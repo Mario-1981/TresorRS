@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  KeyRound,
   Lock,
   Plus,
   RefreshCw,
@@ -11,7 +12,14 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type { PublicGroup, PublicUser } from '../types';
-import { formatBytes, formatDateTime, generateSecurePassword } from '../utils/password';
+import {
+  evaluateLoginPasswordPolicy,
+  formatBytes,
+  formatDateTime,
+  generateSecurePassword,
+} from '../utils/password';
+import { ChangePasswordModal } from './ChangePasswordModal';
+import { PasswordPolicyChecklist } from './PasswordPolicyChecklist';
 
 interface UsersGroupsViewProps {
   currentUser: PublicUser;
@@ -46,6 +54,7 @@ export function UsersGroupsView({
   const [uCanShare, setUCanShare] = useState(false);
   const [uGroupIds, setUGroupIds] = useState<string[]>([]);
   const [savingUser, setSavingUser] = useState(false);
+  const [resetPasswordUser, setResetPasswordUser] = useState<PublicUser | null>(null);
 
   // Create Group Modal
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -85,6 +94,13 @@ export function UsersGroupsView({
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (uAuthSource === 'local') {
+      const check = evaluateLoginPasswordPolicy(uPassword);
+      if (!check.valid) {
+        setError(check.errorMessage || 'Das Passwort erfüllt nicht die Passwortrichtlinie.');
+        return;
+      }
+    }
     setSavingUser(true);
     setError(null);
     try {
@@ -311,7 +327,7 @@ export function UsersGroupsView({
                       uppercase: true,
                       lowercase: true,
                       digits: true,
-                      symbols: false,
+                      symbols: true,
                     })
                   );
                   setUserModalOpen(true);
@@ -432,6 +448,17 @@ export function UsersGroupsView({
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
+                        {user.authSource === 'local' && (
+                          <button
+                            type="button"
+                            onClick={() => setResetPasswordUser(user)}
+                            className="p-1.5 text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 rounded"
+                            title="Anmeldepasswort ändern"
+                            aria-label={`Anmeldepasswort für ${user.username} ändern`}
+                          >
+                            <KeyRound className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleToggleUserActive(user)}
@@ -698,39 +725,42 @@ export function UsersGroupsView({
               </div>
 
               {uAuthSource === 'local' && (
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Initiales Web-Login-Passwort
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      required
-                      minLength={8}
-                      value={uPassword}
-                      onChange={(e) => setUPassword(e.target.value)}
-                      className="flex-1 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setUPassword(
-                          generateSecurePassword({
-                            length: 18,
-                            uppercase: true,
-                            lowercase: true,
-                            digits: true,
-                            symbols: false,
-                          })
-                        )
-                      }
-                      className="p-2 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
-                      title="Neues Passwort generieren"
-                    >
-                      <RefreshCw className="w-4 h-4" />
-                    </button>
-                  </div>
-                </label>
+                <div className="space-y-2">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Initiales Web-Login-Passwort
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        required
+                        minLength={8}
+                        value={uPassword}
+                        onChange={(e) => setUPassword(e.target.value)}
+                        className="flex-1 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setUPassword(
+                            generateSecurePassword({
+                              length: 18,
+                              uppercase: true,
+                              lowercase: true,
+                              digits: true,
+                              symbols: true,
+                            })
+                          )
+                        }
+                        className="p-2 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                        title="Neues Passwort generieren"
+                      >
+                        <RefreshCw className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </label>
+                  <PasswordPolicyChecklist password={uPassword} />
+                </div>
               )}
 
               {groups.length > 0 && (
@@ -774,7 +804,11 @@ export function UsersGroupsView({
                 <button type="button" onClick={() => setUserModalOpen(false)} className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800">
                   Abbrechen
                 </button>
-                <button type="submit" disabled={savingUser} className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-md">
+                <button
+                  type="submit"
+                  disabled={savingUser || (uAuthSource === 'local' && !evaluateLoginPasswordPolicy(uPassword).valid)}
+                  className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-md"
+                >
                   {savingUser ? 'KDBX4 wird erstellt…' : 'Benutzer & KDBX4 anlegen'}
                 </button>
               </div>
@@ -849,6 +883,16 @@ export function UsersGroupsView({
             </form>
           </div>
         </div>
+      )}
+      {resetPasswordUser && (
+        <ChangePasswordModal
+          targetUser={resetPasswordUser}
+          onClose={() => setResetPasswordUser(null)}
+          onSaved={(msg) => {
+            setResetPasswordUser(null);
+            setNotice(msg);
+          }}
+        />
       )}
     </div>
   );

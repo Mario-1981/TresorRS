@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
@@ -69,6 +70,8 @@ interface VaultViewProps {
   onOpenWebDav: () => void;
   onOpenShares: () => void;
   createModalRequestNonce: number;
+  focusEntryId?: string | null;
+  onFocusEntryHandled?: () => void;
 }
 
 type FilterMode = 'all' | 'favorites' | 'shared' | 'totp' | 'ssh' | 'passkeys' | 'attachments';
@@ -100,10 +103,13 @@ export function VaultView({
   onOpenWebDav,
   onOpenShares,
   createModalRequestNonce,
+  focusEntryId,
+  onFocusEntryHandled,
 }: VaultViewProps) {
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [revealedPassword, setRevealedPassword] = useState(false);
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
   const [previewAttachmentName, setPreviewAttachmentName] = useState<string | null>(null);
@@ -149,6 +155,22 @@ export function VaultView({
       setEditorOpen(true);
     }
   }, [createModalRequestNonce]);
+
+  // Focus a specific entry when navigated from DuplicatesView
+  useEffect(() => {
+    if (focusEntryId) {
+      setSearch('');
+      setFilterMode('all');
+      setSelectedEntryId(focusEntryId);
+      setMobileDetailOpen(true);
+      onFocusEntryHandled?.();
+    }
+  }, [focusEntryId, onFocusEntryHandled]);
+
+  // Return to list on mobile if folder switches
+  useEffect(() => {
+    setMobileDetailOpen(false);
+  }, [selectedFolderId]);
 
   const filteredEntries = useMemo(() => {
     if (!vault) return [];
@@ -590,7 +612,11 @@ export function VaultView({
       {/* Master-Detail Split */}
       <div className="grid lg:grid-cols-12 gap-6 items-start">
         {/* Entry List Table */}
-        <div className="lg:col-span-6 xl:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+        <div
+          className={`${
+            mobileDetailOpen && selectedEntry ? 'hidden lg:block' : 'block'
+          } lg:col-span-6 xl:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden`}
+        >
           {filteredEntries.length === 0 ? (
             <div className="p-12 text-center space-y-3">
               <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
@@ -665,16 +691,20 @@ export function VaultView({
                 return (
                   <div
                     key={entry.id}
-                    onClick={() => setSelectedEntryId(entry.id)}
+                    onClick={() => {
+                      setSelectedEntryId(entry.id);
+                      setMobileDetailOpen(true);
+                    }}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         setSelectedEntryId(entry.id);
+                        setMobileDetailOpen(true);
                       }
                     }}
-                    className={`px-4 py-3 flex items-center justify-between gap-4 cursor-pointer transition-colors ${
+                    className={`px-4 py-3.5 sm:py-3 min-h-[56px] flex items-center justify-between gap-4 cursor-pointer transition-colors ${
                       isSelected
                         ? 'bg-blue-50/70 dark:bg-blue-950/30'
                         : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
@@ -787,7 +817,21 @@ export function VaultView({
         </div>
 
         {/* Right Detail Inspector */}
-        <div className="lg:col-span-6 xl:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6">
+        <div
+          className={`${
+            mobileDetailOpen && selectedEntry ? 'block' : 'hidden lg:block'
+          } lg:col-span-6 xl:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 sm:p-6`}
+        >
+          {mobileDetailOpen && selectedEntry && (
+            <button
+              type="button"
+              onClick={() => setMobileDetailOpen(false)}
+              className="lg:hidden mb-4 inline-flex items-center gap-1.5 px-2.5 py-2 -ml-2.5 min-h-[44px] text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md"
+            >
+              <ArrowLeft className="w-4 h-4 shrink-0" />
+              <span>Zurück zur Eintragsliste</span>
+            </button>
+          )}
           {!selectedEntry ? (
             <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
               Wählen Sie links einen Eintrag aus, um Zugangsdaten, Eigenschaften, SSH-Schlüssel, Passkeys und Anhänge

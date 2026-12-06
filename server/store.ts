@@ -12,6 +12,7 @@ import {
   hasPersistentEncryptionKey,
   verifySecret,
 } from './crypto.ts';
+import { assertLoginPasswordPolicy } from './passwordPolicy.ts';
 import {
   createUserKdbx,
   generatePasskeyCredential,
@@ -257,6 +258,7 @@ class VaultStore {
           displayName: 'System-Administrator',
           password: envAdminPassword,
           seedDemoData: true,
+          skipPolicyCheck: true,
         });
       }
     }
@@ -414,6 +416,7 @@ class VaultStore {
     vaultPolicy?: Partial<VaultPolicyConfig>;
     initialGroups?: Array<{ name: string; description: string; ssoGroupClaimValue: string }>;
     ssoConfig?: Partial<SsoConfig>;
+    skipPolicyCheck?: boolean;
   }): Promise<UserRecord> {
     if (this.bootstrapLock || !this.needsBootstrap()) {
       throw new Error('Administrator-Konto wurde bereits eingerichtet');
@@ -424,8 +427,12 @@ class VaultStore {
       if (!this.validateUsername(username)) {
         throw new Error('Ungültiger Benutzername (erlaubt: a-z, 0-9, ., _, -)');
       }
-      if (!input.password || input.password.length < 8) {
-        throw new Error('Administrator-Passwort muss mindestens 8 Zeichen lang sein');
+      if (input.skipPolicyCheck) {
+        if (!input.password || input.password.length < 8) {
+          throw new Error('Administrator-Passwort muss mindestens 8 Zeichen lang sein');
+        }
+      } else {
+        assertLoginPasswordPolicy(input.password || '');
       }
 
       if (input.vaultPolicy) {
@@ -682,8 +689,8 @@ class VaultStore {
     if (this.findUserByEmail(email)) {
       throw new Error(`E-Mail "${email}" ist bereits vergeben`);
     }
-    if (input.authSource === 'local' && (!input.password || input.password.length < 8)) {
-      throw new Error('Lokale Benutzer benötigen ein Passwort mit mindestens 8 Zeichen');
+    if (input.authSource === 'local') {
+      assertLoginPasswordPolicy(input.password || '');
     }
 
     const id = `usr_${crypto.randomBytes(8).toString('hex')}`;
@@ -800,7 +807,8 @@ class VaultStore {
     if (patch.canShare !== undefined) {
       user.canShare = user.role === 'admin' ? true : Boolean(patch.canShare);
     }
-    if (patch.password && patch.password.length >= 8) {
+    if (patch.password !== undefined) {
+      assertLoginPasswordPolicy(patch.password);
       user.passwordHash = hashSecret(patch.password);
     }
 
@@ -902,6 +910,25 @@ class VaultStore {
     if (!user.passwordHash) return null;
     if (!verifySecret(password, user.passwordHash)) return null;
     return user;
+  }
+
+  async changeOwnPassword(userId: string, currentPassword: string, newPassword: string): Promise<void> {
+    const user = this.users.get(userId);
+    if (!user || !user.active) {
+      throw new Error('Benutzerkonto nicht gefunden oder gesperrt');
+    }
+    if (user.authSource !== 'local') {
+      throw new Error('SSO-Konten ändern ihr Anmeldepasswort direkt beim Identity Provider');
+    }
+    if (process.env.ADMIN_PASSWORD?.trim() && user.role === 'admin') {
+      throw new Error('Das Administrator-Passwort wird über die Umgebungsvariable ADMIN_PASSWORD vorgegeben');
+    }
+    if (!user.passwordHash || !verifySecret(currentPassword, user.passwordHash)) {
+      throw new Error('Das aktuelle Anmeldepasswort ist nicht korrekt');
+    }
+    assertLoginPasswordPolicy(newPassword);
+    user.passwordHash = hashSecret(newPassword);
+    await this.getDb().upsertUser(user);
   }
 
   verifyWebDavCredentials(username: string, secret: string): UserRecord | null {

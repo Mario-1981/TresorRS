@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="112" fill="#1d4ed8" />
+  <rect x="44" y="44" width="424" height="424" rx="84" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="10" />
+  <!-- Lock Shackle -->
+  <path
+    d="M180 236v-44c0-42 34-76 76-76s76 34 76 76v44"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="32"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Lock Body -->
+  <rect x="136" y="228" width="240" height="172" rx="34" fill="#ffffff" />
+  <!-- Keyhole -->
+  <circle cx="256" cy="298" r="22" fill="#1d4ed8" />
+  <rect x="245" y="308" width="22" height="44" rx="11" fill="#1d4ed8" />
+</svg>

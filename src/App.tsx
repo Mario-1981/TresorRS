@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Database,
   Folder,
@@ -10,6 +10,7 @@ import {
   Moon,
   Plus,
   Share2,
+  ShieldAlert,
   ShieldCheck,
   Sun,
   Users,
@@ -17,15 +18,19 @@ import {
 } from 'lucide-react';
 import { api, setAuthToken } from './api';
 import { AuthView } from './components/AuthView';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { DatabaseView } from './components/DatabaseView';
+import { DuplicatesView } from './components/DuplicatesView';
+import { OfflineBanner } from './components/OfflineBanner';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { SharesView } from './components/SharesView';
 import { SsoArchitectureView } from './components/SsoArchitectureView';
 import { UsersGroupsView } from './components/UsersGroupsView';
 import { VaultView } from './components/VaultView';
 import { WebDavView } from './components/WebDavView';
-import type { AuthStatusResponse, OutgoingShare, PublicUser, VaultPayload } from './types';
+import type { AuthStatusResponse, OutgoingShare, PublicUser, VaultEntry, VaultPayload } from './types';
 
-type SectionId = 'vault' | 'shares' | 'webdav' | 'users' | 'database' | 'sso';
+type SectionId = 'vault' | 'duplicates' | 'shares' | 'webdav' | 'users' | 'database' | 'sso';
 
 export default function App() {
   const [darkMode, setDarkMode] = useState(false);
@@ -36,14 +41,25 @@ export default function App() {
 
   const [activeSection, setActiveSection] = useState<SectionId>('vault');
   const [selectedFolderId, setSelectedFolderId] = useState<string>('all');
+  const [focusEntryId, setFocusEntryId] = useState<string | null>(null);
   const [vault, setVault] = useState<VaultPayload | null>(null);
   const [vaultLoading, setVaultLoading] = useState(false);
   const [outgoingShares, setOutgoingShares] = useState<OutgoingShare[]>([]);
   const [createEntryNonce, setCreateEntryNonce] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [passwordPolicyWarning, setPasswordPolicyWarning] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute('content', darkMode ? '#0f172a' : '#ffffff');
+    }
+    const statusBarMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (statusBarMeta) {
+      statusBarMeta.setAttribute('content', darkMode ? 'black-translucent' : 'default');
+    }
   }, [darkMode]);
 
   const loadStatus = useCallback(async () => {
@@ -97,10 +113,11 @@ export default function App() {
     }
   }, [currentUser?.id, loadVault, loadOutgoingShares]);
 
-  const handleAuthenticated = (user: PublicUser, notice?: string) => {
+  const handleAuthenticated = (user: PublicUser, notice?: string, passwordPolicyCompliant?: boolean) => {
     setCurrentUser(user);
     setActiveSection('vault');
     setSelectedFolderId('all');
+    setPasswordPolicyWarning(user.authSource === 'local' && passwordPolicyCompliant === false);
     if (notice) setBannerNotice(notice);
     void loadStatus();
   };
@@ -116,8 +133,30 @@ export default function App() {
     setVault(null);
     setOutgoingShares([]);
     setBannerNotice(null);
+    setPasswordPolicyWarning(false);
+    setChangePasswordOpen(false);
     void loadStatus();
   };
+
+  const duplicateEntryCount = useMemo(() => {
+    if (!vault) return 0;
+    const counts = new Map<string, number>();
+    for (const entry of vault.entries) {
+      if (!entry.password) continue;
+      counts.set(entry.password, (counts.get(entry.password) || 0) + 1);
+    }
+    let affected = 0;
+    for (const c of counts.values()) {
+      if (c >= 2) affected += c;
+    }
+    return affected;
+  }, [vault]);
+
+  const handleOpenEntryFromDuplicates = useCallback((entry: VaultEntry) => {
+    setSelectedFolderId(entry.folderId);
+    setFocusEntryId(entry.id);
+    setActiveSection('vault');
+  }, []);
 
   if (statusError) {
     return (
@@ -160,6 +199,7 @@ export default function App() {
 
   const sectionLabels: Record<SectionId, string> = {
     vault: 'KDBX4-Tresor',
+    duplicates: 'Doppelte Passwörter',
     shares: 'Freigaben',
     webdav: 'WebDAV & KeePass',
     users: 'Benutzer & Gruppen',
@@ -172,8 +212,19 @@ export default function App() {
       ? 'Alle Einträge'
       : vault?.folders.find((f) => f.id === selectedFolderId)?.name || 'Alle Einträge';
 
-  const navItems: Array<{ id: SectionId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  const navItems: Array<{
+    id: SectionId;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    count?: number;
+  }> = [
     { id: 'vault', label: 'Tresor', icon: KeyRound },
+    {
+      id: 'duplicates',
+      label: 'Doppelte Passwörter',
+      icon: ShieldAlert,
+      count: duplicateEntryCount > 0 ? duplicateEntryCount : undefined,
+    },
     { id: 'shares', label: 'Freigaben', icon: Share2 },
     { id: 'webdav', label: 'WebDAV & KeePass', icon: FolderSync },
     { id: 'users', label: 'Benutzer & Gruppen', icon: Users },
@@ -182,8 +233,8 @@ export default function App() {
   ];
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800">
-      <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+    <div className="flex flex-col h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 pt-safe pb-safe">
+      <div className="h-14 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5 whitespace-nowrap">
           <Lock className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" aria-hidden="true" />
           <span className="font-display text-base font-semibold tracking-tight text-slate-900 dark:text-white">
@@ -193,7 +244,7 @@ export default function App() {
         <button
           type="button"
           onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+          className="lg:hidden p-2 -mr-2 min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-white rounded-md"
           aria-label="Menü schließen"
         >
           <X className="w-4 h-4" />
@@ -213,14 +264,21 @@ export default function App() {
                   setActiveSection(item.id);
                   setMobileMenuOpen(false);
                 }}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 lg:py-2 min-h-[44px] lg:min-h-0 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-300'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <span className="flex items-center gap-2.5 min-w-0 truncate">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.count !== undefined && (
+                  <span className="font-mono tabular-nums text-xs text-amber-700 dark:text-amber-400 shrink-0">
+                    {item.count}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -321,7 +379,7 @@ export default function App() {
       </div>
 
       {/* Signed-in User Footer */}
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5 shrink-0">
         <div className="min-w-0">
           <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
             {currentUser.displayName}
@@ -330,11 +388,25 @@ export default function App() {
             {currentUser.username} · {currentUser.role === 'admin' ? 'Administrator' : 'Mitglied'}
           </div>
         </div>
+        <PWAInstallButton variant="sidebar" onAction={() => setMobileMenuOpen(false)} />
+        {currentUser.authSource === 'local' && (
+          <button
+            type="button"
+            onClick={() => {
+              setChangePasswordOpen(true);
+              setMobileMenuOpen(false);
+            }}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 min-h-[44px] lg:min-h-0 lg:py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <KeyRound className="w-3.5 h-3.5 shrink-0" />
+            <span>Passwort ändern</span>
+          </button>
+        )}
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-2 min-h-[44px] lg:min-h-0 lg:py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
             <span>{darkMode ? 'Hell' : 'Dunkel'}</span>
@@ -342,7 +414,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => void handleLogout()}
-            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-2 min-h-[44px] lg:min-h-0 lg:py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Abmelden</span>
@@ -353,14 +425,14 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen">{sidebarContent}</aside>
+    <div className="min-h-dvh bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex pl-safe pr-safe">
+      {/* Desktop / iPad Landscape Sidebar */}
+      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-dvh">{sidebarContent}</aside>
 
-      {/* Mobile Sidebar Drawer */}
+      {/* Mobile & iPad Portrait Sidebar Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-64 h-full shrink-0">{sidebarContent}</div>
+          <div className="w-72 max-w-[85vw] h-dvh shrink-0">{sidebarContent}</div>
           <div className="flex-1 bg-slate-950/50" onClick={() => setMobileMenuOpen(false)} />
         </div>
       )}
@@ -368,57 +440,86 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Bar Contract: Breadcrumb on Left, Single Primary Action on Right */}
-        <header className="h-14 sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-6 flex items-center justify-between gap-6">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 -ml-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md"
-              aria-label="Navigation öffnen"
-            >
-              <Menu className="w-4 h-4" />
-            </button>
-            <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0 truncate">
-              <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">TresorRS</span>
-              <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">/</span>
-              <span className="font-medium text-slate-900 dark:text-white whitespace-nowrap">
-                {sectionLabels[activeSection]}
-              </span>
-              {activeSection === 'vault' && (
-                <>
-                  <span className="text-slate-300 dark:text-slate-700 hidden sm:inline" aria-hidden="true">/</span>
-                  <span className="text-slate-600 dark:text-slate-400 truncate hidden sm:inline">
-                    {selectedFolderName}
-                  </span>
-                </>
-              )}
-            </nav>
-          </div>
+        <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 pt-safe">
+          <div className="h-12 sm:h-14 px-4 sm:px-6 flex items-center justify-between gap-4 sm:gap-6">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                className="lg:hidden p-2 -ml-2 min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md"
+                aria-label="Navigation öffnen"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0 truncate">
+                <span className="hidden sm:inline text-slate-500 dark:text-slate-400 whitespace-nowrap">TresorRS</span>
+                <span className="hidden sm:inline text-slate-300 dark:text-slate-700" aria-hidden="true">/</span>
+                <span className="font-medium text-slate-900 dark:text-white truncate">
+                  {sectionLabels[activeSection]}
+                </span>
+                {activeSection === 'vault' && (
+                  <>
+                    <span className="text-slate-300 dark:text-slate-700 hidden sm:inline" aria-hidden="true">/</span>
+                    <span className="text-slate-600 dark:text-slate-400 truncate hidden sm:inline">
+                      {selectedFolderName}
+                    </span>
+                  </>
+                )}
+              </nav>
+            </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {activeSection === 'vault' ? (
-              <button
-                type="button"
-                onClick={() => setCreateEntryNonce((n) => n + 1)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Neuer Eintrag</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setActiveSection('vault')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
-              >
-                <KeyRound className="w-3.5 h-3.5" />
-                <span>Zum Tresor</span>
-              </button>
-            )}
+            <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+              {activeSection === 'vault' ? (
+                <button
+                  type="button"
+                  onClick={() => setCreateEntryNonce((n) => n + 1)}
+                  className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Neuer Eintrag</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('vault')}
+                  className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Zum Tresor</span>
+                </button>
+              )}
+            </div>
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[1280px] mx-auto px-6 py-6 space-y-6">
+        <OfflineBanner />
+
+        <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 pt-5 sm:pt-6 pb-24 md:pb-6 space-y-6">
+          {passwordPolicyWarning && (
+            <div className="p-3.5 text-xs text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-md flex flex-wrap items-center justify-between gap-3">
+              <span>
+                Ihr aktuelles Web-Anmeldepasswort entspricht nicht der Passwortrichtlinie (mindestens 8 Zeichen sowie
+                3 von 4 Zeichenarten: Großbuchstaben, Kleinbuchstaben, Zahlen, Sonderzeichen).
+              </span>
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setChangePasswordOpen(true)}
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-amber-700 hover:bg-amber-800 rounded-md whitespace-nowrap"
+                >
+                  Passwort jetzt ändern
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPasswordPolicyWarning(false)}
+                  className="underline whitespace-nowrap"
+                >
+                  Später
+                </button>
+              </div>
+            </div>
+          )}
+
           {bannerNotice && (
             <div className="p-3.5 text-xs text-blue-900 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 rounded-md flex items-center justify-between gap-4">
               <span>{bannerNotice}</span>
@@ -445,6 +546,18 @@ export default function App() {
               onOpenWebDav={() => setActiveSection('webdav')}
               onOpenShares={() => setActiveSection('shares')}
               createModalRequestNonce={createEntryNonce}
+              focusEntryId={focusEntryId}
+              onFocusEntryHandled={() => setFocusEntryId(null)}
+            />
+          )}
+
+          {activeSection === 'duplicates' && (
+            <DuplicatesView
+              vault={vault}
+              loading={vaultLoading}
+              onVaultUpdated={setVault}
+              onOpenEntryInVault={handleOpenEntryFromDuplicates}
+              onOpenVault={() => setActiveSection('vault')}
             />
           )}
 
@@ -473,6 +586,85 @@ export default function App() {
           {activeSection === 'sso' && <SsoArchitectureView currentUser={currentUser} />}
         </main>
       </div>
+
+      {/* Compact Mobile Thumb-Zone Bottom Navigation (iPhone & Android phones) */}
+      <nav
+        aria-label="Mobilnavigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
+      >
+        <div className="grid grid-cols-4 h-14">
+          <button
+            type="button"
+            onClick={() => setActiveSection('vault')}
+            className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-medium transition-colors ${
+              activeSection === 'vault'
+                ? 'text-blue-700 dark:text-blue-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <KeyRound className="w-5 h-5" />
+            <span>Tresor</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('duplicates')}
+            className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-medium transition-colors ${
+              activeSection === 'duplicates'
+                ? 'text-blue-700 dark:text-blue-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <span className="relative inline-flex items-center justify-center">
+              <ShieldAlert className="w-5 h-5" />
+              {duplicateEntryCount > 0 && (
+                <span className="ml-1 font-mono tabular-nums text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                  {duplicateEntryCount}
+                </span>
+              )}
+            </span>
+            <span>Duplikate</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('shares')}
+            className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-medium transition-colors ${
+              activeSection === 'shares'
+                ? 'text-blue-700 dark:text-blue-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Share2 className="w-5 h-5" />
+            <span>Freigaben</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[10px] font-medium transition-colors ${
+              mobileMenuOpen ||
+              activeSection === 'webdav' ||
+              activeSection === 'users' ||
+              activeSection === 'database' ||
+              activeSection === 'sso'
+                ? 'text-blue-700 dark:text-blue-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Menu className="w-5 h-5" />
+            <span>Mehr</span>
+          </button>
+        </div>
+      </nav>
+
+      {changePasswordOpen && (
+        <ChangePasswordModal
+          onClose={() => setChangePasswordOpen(false)}
+          onSaved={(msg) => {
+            setChangePasswordOpen(false);
+            setPasswordPolicyWarning(false);
+            setBannerNotice(msg);
+          }}
+        />
+      )}
     </div>
   );
 }

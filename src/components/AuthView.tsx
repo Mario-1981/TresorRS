@@ -2,13 +2,15 @@ import React, { useState } from 'react';
 import { ArrowRight, Eye, EyeOff, KeyRound, Lock, ShieldCheck, Sun, Moon } from 'lucide-react';
 import { api, setAuthToken } from '../api';
 import type { AuthStatusResponse, PublicUser } from '../types';
+import { OfflineBanner } from './OfflineBanner';
+import { PWAInstallButton } from './PWAInstallButton';
 import { SetupWizard } from './SetupWizard';
 
 interface AuthViewProps {
   status: AuthStatusResponse;
   darkMode: boolean;
   onToggleDark: () => void;
-  onAuthenticated: (user: PublicUser, notice?: string) => void;
+  onAuthenticated: (user: PublicUser, notice?: string, passwordPolicyCompliant?: boolean) => void;
 }
 
 const SSO_PRESET_GROUPS = [
@@ -51,7 +53,7 @@ export function AuthView({ status, darkMode, onToggleDark, onAuthenticated }: Au
     try {
       const res = await api.login(identifier, password);
       setAuthToken(res.token);
-      onAuthenticated(res.user);
+      onAuthenticated(res.user, undefined, res.passwordPolicyCompliant);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Anmeldung fehlgeschlagen');
     } finally {
@@ -88,31 +90,35 @@ export function AuthView({ status, darkMode, onToggleDark, onAuthenticated }: Au
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      <header className="h-14 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 flex items-center justify-between gap-8">
-        <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
-          <Lock className="w-4 h-4 text-blue-700 dark:text-blue-400" aria-hidden="true" />
-          <span className="font-display text-base font-semibold tracking-tight">TresorRS</span>
+    <div className="min-h-dvh bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col pb-safe pl-safe pr-safe">
+      <header className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 pt-safe">
+        <div className="h-14 px-4 sm:px-6 flex items-center justify-between gap-6">
+          <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <Lock className="w-4 h-4 text-blue-700 dark:text-blue-400" aria-hidden="true" />
+            <span className="font-display text-base font-semibold tracking-tight">TresorRS</span>
+          </div>
+          <div className="text-xs text-slate-500 dark:text-slate-400 hidden sm:flex items-center gap-2 whitespace-nowrap">
+            <span>KDBX4-Tresor</span>
+            <span aria-hidden="true">·</span>
+            <span>WebDAV für KeePass</span>
+            <span aria-hidden="true">·</span>
+            <span>OIDC & SAML SSO</span>
+          </div>
+          <button
+            type="button"
+            onClick={onToggleDark}
+            className="inline-flex items-center gap-2 px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            aria-label={darkMode ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}
+          >
+            {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            <span>{darkMode ? 'Hell' : 'Dunkel'}</span>
+          </button>
         </div>
-        <div className="text-xs text-slate-500 dark:text-slate-400 hidden sm:flex items-center gap-2 whitespace-nowrap">
-          <span>KDBX4-Tresor</span>
-          <span aria-hidden="true">·</span>
-          <span>WebDAV für KeePass</span>
-          <span aria-hidden="true">·</span>
-          <span>OIDC & SAML SSO</span>
-        </div>
-        <button
-          type="button"
-          onClick={onToggleDark}
-          className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
-          aria-label={darkMode ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}
-        >
-          {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-          <span>{darkMode ? 'Hell' : 'Dunkel'}</span>
-        </button>
       </header>
 
-      <main className="flex-1 grid lg:grid-cols-12 max-w-6xl w-full mx-auto px-6 py-12 gap-12 items-center">
+      <OfflineBanner />
+
+      <main className="flex-1 grid lg:grid-cols-12 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-12 gap-8 sm:gap-12 items-center">
         {/* Left: Architecture & Value Summary */}
         <section className="lg:col-span-6 space-y-6">
           <div className="space-y-3">
@@ -323,6 +329,10 @@ export function AuthView({ status, darkMode, onToggleDark, onAuthenticated }: Au
                     </form>
                   </>
                 )}
+
+                <div className="pt-2 flex justify-center sm:justify-start">
+                  <PWAInstallButton variant="compact" />
+                </div>
             </div>
           </div>
         </section>

@@ -28,7 +28,12 @@ import type {
   PublicUser,
   VaultPolicyConfig,
 } from '../types';
-import { evaluatePasswordStrength, generateSecurePassword } from '../utils/password';
+import {
+  evaluateLoginPasswordPolicy,
+  evaluatePasswordStrength,
+  generateSecurePassword,
+} from '../utils/password';
+import { PasswordPolicyChecklist } from './PasswordPolicyChecklist';
 
 interface SetupWizardProps {
   status: AuthStatusResponse;
@@ -161,8 +166,12 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
       if (!email.trim() || !email.includes('@')) {
         return 'Bitte geben Sie eine gültige E-Mail-Adresse ein.';
       }
-      if (password.length < 8) {
-        return 'Das Administrator-Passwort muss mindestens 8 Zeichen lang sein.';
+      const policyCheck = evaluateLoginPasswordPolicy(password);
+      if (!policyCheck.valid) {
+        return (
+          policyCheck.errorMessage ||
+          'Das Administrator-Passwort muss mindestens 8 Zeichen lang sein und 3 von 4 Zeichenarten erfüllen.'
+        );
       }
       if (password !== passwordConfirm) {
         return 'Die beiden Passwörter stimmen nicht überein.';
@@ -609,7 +618,7 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                          Web-Anmeldepasswort (mind. 8 Zeichen)
+                          Web-Anmeldepasswort (mind. 8 Zeichen, 3 von 4 Zeichenarten)
                         </span>
                         {password && (
                           <span
@@ -664,6 +673,7 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                           <span>Generieren</span>
                         </button>
                       </div>
+                      <PasswordPolicyChecklist password={password} />
                     </div>
 
                     <label className="block space-y-1.5">

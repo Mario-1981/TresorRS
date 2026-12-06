@@ -88,9 +88,15 @@ export const api = {
     }),
 
   login: (identifier: string, password: string) =>
-    apiRequest<{ token: string; user: PublicUser }>('/api/auth/login', {
+    apiRequest<{ token: string; user: PublicUser; passwordPolicyCompliant?: boolean }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ identifier, password }),
+    }),
+
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiRequest<{ ok: boolean }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
     }),
 
   simulateSsoLogin: (payload: {

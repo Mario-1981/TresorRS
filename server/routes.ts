@@ -38,6 +38,7 @@ import {
   MAX_IMPORT_TEXT_BYTES,
   parseTextImportFile,
 } from './importer.ts';
+import { evaluateLoginPasswordPolicy } from './passwordPolicy.ts';
 import { store } from './store.ts';
 import {
   normalizeShareFieldOptions,
@@ -325,10 +326,28 @@ export function createApiRouter(): express.Router {
       return;
     }
     const session = store.createSession(user.id, 'local');
+    const policyEval = evaluateLoginPasswordPolicy(password);
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       token: session.token,
       user: store.toPublicUser(user),
+      passwordPolicyCompliant: policyEval.valid,
     });
+  });
+
+  router.post('/auth/change-password', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const { currentPassword, newPassword } = req.body ?? {};
+      if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+        res.status(400).json({ error: 'Aktuelles und neues Passwort sind erforderlich' });
+        return;
+      }
+      await store.changeOwnPassword(req.authUser!.id, currentPassword, newPassword);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Passwort konnte nicht geändert werden' });
+    }
   });
 
   router.post('/auth/logout', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -1113,7 +1132,7 @@ export function createApiRouter(): express.Router {
         active: typeof active === 'boolean' ? active : undefined,
         canShare: typeof canShare === 'boolean' ? canShare : undefined,
         groupIds: Array.isArray(groupIds) ? groupIds.map(String) : undefined,
-        password: typeof password === 'string' && password.length > 0 ? password : undefined,
+        password: typeof password === 'string' && password !== '' ? password : undefined,
       });
       res.json({ user: store.toPublicUser(updated) });
     } catch (err) {
