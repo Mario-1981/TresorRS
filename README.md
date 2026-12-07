@@ -1,5 +1,7 @@
 # TresorRS
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **TresorRS** ist ein webbasierter **KDBX 4.0 Passwortmanager** für Teams und Selbsthoster mit persönlichem Tresor pro Benutzer, nativer **WebDAV-Anbindung (RFC 4918)** für KeePass-Clients, feingranularen **Nur-Lese-Freigaben**, **SQLite & MariaDB** inkl. Live-Migration, **OIDC/SAML-SSO** sowie vollständiger **PWA-Unterstützung** für iPhone, iPad und Android.
 
 ---
@@ -260,6 +262,7 @@ Alle verfügbaren Variablen sind in [`.env.example`](.env.example) dokumentiert:
 │   └── docker-alpine.yml   # GitHub Actions Multi-Arch Alpine-Build & GHCR-Publish
 ├── Dockerfile              # Multi-Stage Alpine-Linux-Container (node:22-alpine, Non-Root)
 ├── docker-compose.yml      # Compose-Setup inkl. optionalem MariaDB-Profil
+├── LICENSE                 # MIT-Lizenz
 ├── .env.example            # Vorlage für Umgebungsvariablen
 ├── server.ts               # Express-Einstiegspunkt (API, WebDAV, SPA-Auslieferung)
 ├── server/                 # Backend-Module (KDBX4, WebDAV, SQLite/MariaDB, Import, Freigaben)
@@ -267,3 +270,9 @@ Alle verfügbaren Variablen sind in [`.env.example`](.env.example) dokumentiert:
 ├── public/                 # App-Icons (PWA, Maskable & Apple Touch Icons)
 └── rust-backend/           # Referenz-Backend in Rust (inkl. Alpine-Dockerfile)
 ```
+
+---
+
+## Lizenz
+
+Dieses Projekt steht unter der **MIT-Lizenz** — siehe die Datei [`LICENSE`](LICENSE) für Details.

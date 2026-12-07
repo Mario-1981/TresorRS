@@ -58,6 +58,7 @@ FROM node:22-alpine AS runtime
 
 LABEL org.opencontainers.image.title="TresorRS" \
       org.opencontainers.image.description="Webbasierter KDBX4-Passwortmanager mit WebDAV, Freigaben & SSO auf Alpine Linux" \
+      org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.base.name="node:22-alpine"
 
 # tini als sauberer PID-1-Init-Prozess, TLS-Zertifikate & Zeitzonen
