@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
 # ==============================================================================
-# Stage 1: Frontend-Build & Abhängigkeiten (Alpine Linux)
+# Stage 1: Frontend-Build auf dem nativen Build-Host ($BUILDPLATFORM)
+# Verhindert langsame/instabile QEMU-Emulation (SIGILL) bei linux/arm64-Builds
 # ==============================================================================
-FROM node:22-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 
 WORKDIR /app
 
@@ -20,11 +21,38 @@ COPY src ./src
 COPY server ./server
 COPY rust-backend ./rust-backend
 
-# React + PWA Produktions-Build erzeugen und Dev-Abhängigkeiten entfernen
-RUN npm run build && npm prune --omit=dev
+# Architekturunabhängiges React- & PWA-Produktionsbundle erzeugen
+RUN npm run build
 
 # ==============================================================================
-# Stage 2: Minimales Alpine-Linux-Runtime-Image (Non-Root)
+# Stage 2: Minimale, architekturunabhängige Server-Abhängigkeiten (Pure JS/WASM)
+# Läuft ebenfalls nativ auf $BUILDPLATFORM — kein Vite/Rolldown/Oxide im Runtime-Image
+# ==============================================================================
+FROM --platform=$BUILDPLATFORM node:22-alpine AS runtime-deps
+
+WORKDIR /runtime
+
+COPY package.json ./
+RUN node -e '\
+  const fs = require("node:fs"); \
+  const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8")); \
+  const keep = ["dotenv", "express", "hash-wasm", "kdbxweb", "mysql2", "otpauth"]; \
+  const dependencies = {}; \
+  for (const name of keep) { \
+    if (pkg.dependencies && pkg.dependencies[name]) { \
+      dependencies[name] = pkg.dependencies[name]; \
+    } \
+  } \
+  fs.writeFileSync("./package.json", JSON.stringify({ \
+    name: "tresor-rs", \
+    private: true, \
+    type: "module", \
+    dependencies \
+  }, null, 2)); \
+' && npm install --omit=dev --no-audit --no-fund
+
+# ==============================================================================
+# Stage 3: Minimales Alpine-Linux-Runtime-Image (linux/amd64 & linux/arm64, Non-Root)
 # ==============================================================================
 FROM node:22-alpine AS runtime
 
@@ -39,9 +67,9 @@ RUN apk add --no-cache tini ca-certificates tzdata \
 
 WORKDIR /app
 
-# Produktionsartefakte mit korrektem Besitzer kopieren
-COPY --from=builder --chown=tresor:tresor /app/package.json ./package.json
-COPY --from=builder --chown=tresor:tresor /app/node_modules ./node_modules
+# Produktionsartefakte & reine Server-Abhängigkeiten kopieren
+COPY --from=runtime-deps --chown=tresor:tresor /runtime/package.json ./package.json
+COPY --from=runtime-deps --chown=tresor:tresor /runtime/node_modules ./node_modules
 COPY --from=builder --chown=tresor:tresor /app/dist ./dist
 COPY --from=builder --chown=tresor:tresor /app/server.ts ./server.ts
 COPY --from=builder --chown=tresor:tresor /app/server ./server
