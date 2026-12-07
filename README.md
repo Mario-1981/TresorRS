@@ -76,7 +76,7 @@ docker compose --profile mariadb up -d --build
 Der Workflow [`.github/workflows/docker-alpine.yml`](.github/workflows/docker-alpine.yml) baut automatisch ein minimales, gehärtetes Alpine-Linux-Image (`node:22-alpine`, Non-Root-Benutzer `tresor`, `tini` als Init-Prozess, Healthcheck auf `/api/health`):
 
 - **Pull Requests (`main` / `master`)**: Baut den Alpine-Container und führt einen automatischen Smoke-Test gegen `/api/health`, `/api/auth/status` und `/manifest.webmanifest` durch.
-- **Push auf `main` / `master` oder Git-Tag `v*.*.*`**: Führt den Smoke-Test aus, baut Multi-Arch-Images für **`linux/amd64`** und **`linux/arm64`**, pusht sie über `${{ secrets.GITHUB_TOKEN }}` in die **GitHub Container Registry (`ghcr.io`)** und erzeugt eine Build-Provenance-Attestierung.
+- **Push auf `main` / `master` oder Git-Tag `v*.*.*`**: Führt den Smoke-Test aus, baut Multi-Arch-Images für **`linux/amd64`** und **`linux/arm64`** und pusht sie über `${{ secrets.GITHUB_TOKEN }}` direkt in die **GitHub Container Registry (`ghcr.io`)** (funktioniert sowohl in privaten als auch öffentlichen Repositories).
 - **Manueller Start**: Jederzeit über den GitHub-Tab **Actions → Build & Publish Alpine Docker Container → Run workflow** (optional mit eigenem Tag).
 
 Es müssen keine zusätzlichen Registry-Secrets in GitHub angelegt werden.
