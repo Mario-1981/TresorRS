@@ -1,0 +1,25 @@
+# Build- & Laufzeitartefakte
+node_modules
+dist
+dev-dist
+data
+*.log
+
+# Git & CI
+.git
+.gitignore
+.github
+
+# Lokale Umgebungsvariablen & Secrets
+.env
+.env.*
+!.env.example
+
+# Editor & OS
+.DS_Store
+Thumbs.db
+.vscode
+.idea
+
+# Rust Build-Cache
+rust-backend/target

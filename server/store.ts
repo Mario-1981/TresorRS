@@ -58,7 +58,9 @@ import {
   type WebDavLockRecord,
 } from './types.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 const VAULTS_DIR = path.resolve(DATA_DIR, 'vaults');
 const STAGING_DIR = path.resolve(DATA_DIR, 'webdav-staging');
 const LEGACY_STATE_FILE = path.resolve(DATA_DIR, 'state.json');

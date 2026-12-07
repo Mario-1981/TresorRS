@@ -1,0 +1,64 @@
+services:
+  tresor-rs:
+    # Nutzt das automatisch via GitHub Actions gebaute Alpine-Image (GHCR)
+    # oder baut lokal via: docker compose up -d --build
+    image: ${TRESOR_IMAGE:-ghcr.io/owner/tresor-rs:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tresor-rs
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATA_DIR: /app/data
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      # Empfohlen: mindestens 32 zufällige Zeichen setzen (z. B. openssl rand -hex 32)
+      VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      # Datenbank-Backend: "sqlite" (Standard) oder "mariadb"
+      DB_TYPE: ${DB_TYPE:-sqlite}
+      SQLITE_PATH: /app/data/tresor.db
+      MARIADB_HOST: ${MARIADB_HOST:-mariadb}
+      MARIADB_PORT: ${MARIADB_PORT:-3306}
+      MARIADB_USER: ${MARIADB_USER:-tresor}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:-}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-tresor_rs}
+      MARIADB_SSL: ${MARIADB_SSL:-false}
+    volumes:
+      - tresor_data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # Optionaler MariaDB-Dienst: starten mit "docker compose --profile mariadb up -d"
+  mariadb:
+    image: mariadb:11
+    container_name: tresor-rs-mariadb
+    profiles: ["mariadb"]
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-tresor_rs}
+      MARIADB_USER: ${MARIADB_USER:-tresor}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?Bitte MARIADB_PASSWORD in .env setzen}
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?Bitte MARIADB_ROOT_PASSWORD in .env setzen}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  tresor_data:
+  mariadb_data:

@@ -24,7 +24,9 @@ import {
 export const CURRENT_SCHEMA_VERSION = 3;
 const DEFAULT_FIELDS_JSON = JSON.stringify(DEFAULT_SHARE_FIELDS);
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 const DB_RUNTIME_CONFIG_FILE = path.resolve(DATA_DIR, 'db-config.json');
 const SAFE_HOST_RE = /^[a-zA-Z0-9._:-]{1,253}$/;
 const SAFE_DB_NAME_RE = /^[a-zA-Z0-9_$-]{1,64}$/;

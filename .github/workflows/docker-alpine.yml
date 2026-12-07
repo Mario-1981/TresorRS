@@ -1,0 +1,140 @@
+name: Build & Publish Alpine Docker Container
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      custom_tag:
+        description: 'Optionaler zusätzlicher Image-Tag (z. B. beta oder 1.0.0)'
+        required: false
+        type: string
+
+concurrency:
+  group: docker-alpine-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-test:
+    name: Alpine-Container bauen & Smoke-Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Docker Buildx einrichten
+        uses: docker/setup-buildx-action@v3
+
+      - name: Alpine-Image lokal für Smoke-Test bauen
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          tags: tresor-rs:smoke-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Container-Healthcheck & Endpunkte prüfen
+        run: |
+          docker run -d --name tresor-smoke \
+            -p 3000:3000 \
+            -e VAULT_ENCRYPTION_KEY="ci-smoke-test-key-minimum-32-chars-ok" \
+            tresor-rs:smoke-test
+
+          trap 'docker logs tresor-smoke || true; docker rm -f tresor-smoke || true' EXIT
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:3000/api/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:3000/api/auth/status | grep -q '"needsBootstrap"'
+          curl -fsS http://127.0.0.1:3000/manifest.webmanifest | grep -q '"TresorRS"'
+          docker exec tresor-smoke cat /etc/alpine-release
+          echo "Alpine Docker Smoke-Test erfolgreich bestanden."
+
+  publish-ghcr:
+    name: Multi-Arch Alpine-Image nach GHCR veröffentlichen
+    needs: build-and-test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: QEMU für Multi-Arch-Build (amd64 & arm64) einrichten
+        uses: docker/setup-qemu-action@v3
+
+      - name: Docker Buildx einrichten
+        uses: docker/setup-buildx-action@v3
+
+      - name: Bei GitHub Container Registry (GHCR) anmelden
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Repository-Namen für GHCR in Kleinbuchstaben normalisieren
+        id: repo
+        run: |
+          echo "image_lower=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Docker-Metadaten & Tags erzeugen
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.repo.outputs.image_lower }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=alpine,enable={{is_default_branch}}
+            type=raw,value=${{ inputs.custom_tag }},enable=${{ inputs.custom_tag != '' }}
+
+      - name: Multi-Arch Alpine-Image bauen und nach GHCR pushen
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build-Provenance-Attestierung erzeugen
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ steps.repo.outputs.image_lower }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

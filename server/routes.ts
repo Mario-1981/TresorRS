@@ -249,6 +249,11 @@ const ALLOWED_RUST_FILES = [
 export function createApiRouter(): express.Router {
   const router = express.Router();
 
+  // --- Healthcheck (Docker / Kubernetes / Loadbalancer) ---
+  router.get('/health', (_req: Request, res: Response) => {
+    res.status(200).json({ status: 'ok', service: 'tresor-rs' });
+  });
+
   // --- Auth & Bootstrap ---
   router.get('/auth/status', (_req: Request, res: Response) => {
     const sso = store.getSsoConfig();

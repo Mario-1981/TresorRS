@@ -3,7 +3,6 @@ import express from 'express';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import { createApiRouter } from './server/routes.ts';
 import { store } from './server/store.ts';
 import { createWebDavRouter } from './server/webdav.ts';
@@ -34,6 +33,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -58,6 +58,17 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`TresorRS server listening on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down TresorRS gracefully...`);
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((err) => {
