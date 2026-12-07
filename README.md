@@ -35,7 +35,7 @@
 
 ## Schnellstart mit Docker (Alpine Linux)
 
-### 1. Image direkt aus der GitHub Container Registry (GHCR) starten
+### 1. Schnellstart mit `docker run` (GHCR-Image)
 
 ```bash
 docker run -d \
@@ -50,22 +50,140 @@ docker run -d \
 
 Anschließend die Oberfläche unter `http://localhost:3000` öffnen und den Ersteinrichtungs-Assistenten abschließen.
 
-### 2. Betrieb mit Docker Compose (SQLite)
+### 2. Schnellstart mit `docker compose` (SQLite, empfohlen)
 
-1. `.env.example` nach `.env` kopieren und mindestens `VAULT_ENCRYPTION_KEY` (≥ 32 Zeichen) sowie `APP_URL` setzen:
-   ```bash
-   cp .env.example .env
-   ```
-2. Container starten (baut lokal oder zieht das konfigurierte GHCR-Image):
-   ```bash
-   docker compose up -d --build
-   ```
+Erstelle eine `docker-compose.yml` auf deinem Server (ohne das Repository klonen zu müssen):
 
-### 3. Betrieb mit Docker Compose + MariaDB
+```yaml
+services:
+  tresor-rs:
+    image: ghcr.io/<DEIN-GITHUB-USER>/<DEIN-REPO>:latest
+    container_name: tresor-rs
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATA_DIR: /app/data
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY:?Bitte VAULT_ENCRYPTION_KEY in .env setzen}
+      DB_TYPE: sqlite
+      SQLITE_PATH: /app/data/tresor.db
+    volumes:
+      - tresor_data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
-In `.env` zusätzlich `DB_TYPE="mariadb"`, `MARIADB_PASSWORD` und `MARIADB_ROOT_PASSWORD` setzen und mit dem Profil `mariadb` starten:
+volumes:
+  tresor_data:
+```
+
+Erzeuge eine `.env`-Datei mit sicherem Verschlüsselungsschlüssel und starte den Container:
 
 ```bash
+cat <<EOF > .env
+APP_URL=https://tresor.example.com
+VAULT_ENCRYPTION_KEY=$(openssl rand -hex 32)
+EOF
+
+docker compose up -d
+```
+
+**Update auf eine neue Version:**
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+*(Bei privaten GHCR-Paketen einmalig vorab mit `echo "<GITHUB_PAT>" | docker login ghcr.io -u <DEIN-GITHUB-USER> --password-stdin` anmelden.)*
+
+### 3. Schnellstart mit `docker compose` + MariaDB
+
+```yaml
+services:
+  tresor-rs:
+    image: ghcr.io/<DEIN-GITHUB-USER>/<DEIN-REPO>:latest
+    container_name: tresor-rs
+    restart: unless-stopped
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATA_DIR: /app/data
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY:?Bitte VAULT_ENCRYPTION_KEY in .env setzen}
+      DB_TYPE: mariadb
+      MARIADB_HOST: mariadb
+      MARIADB_PORT: "3306"
+      MARIADB_USER: ${MARIADB_USER:-tresor}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?Bitte MARIADB_PASSWORD in .env setzen}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-tresor_rs}
+    volumes:
+      - tresor_data:/app/data
+    security_opt:
+      - no-new-privileges:true
+
+  mariadb:
+    image: mariadb:11
+    container_name: tresor-rs-mariadb
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-tresor_rs}
+      MARIADB_USER: ${MARIADB_USER:-tresor}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?Bitte MARIADB_PASSWORD in .env setzen}
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?Bitte MARIADB_ROOT_PASSWORD in .env setzen}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  tresor_data:
+  mariadb_data:
+```
+
+`.env` anlegen und Stack starten:
+
+```bash
+cat <<EOF > .env
+APP_URL=https://tresor.example.com
+VAULT_ENCRYPTION_KEY=$(openssl rand -hex 32)
+MARIADB_DATABASE=tresor_rs
+MARIADB_USER=tresor
+MARIADB_PASSWORD=$(openssl rand -hex 24)
+MARIADB_ROOT_PASSWORD=$(openssl rand -hex 24)
+EOF
+
+docker compose up -d
+```
+
+### 4. Direkt aus dem geklonten Repository bauen
+
+Im Repository liegt bereits eine fertige [`docker-compose.yml`](docker-compose.yml) (inkl. optionalem MariaDB-Profil):
+
+```bash
+cp .env.example .env
+# In .env mindestens VAULT_ENCRYPTION_KEY und APP_URL eintragen
+
+# Mit SQLite bauen & starten:
+docker compose up -d --build
+
+# Oder mit MariaDB-Profil bauen & starten:
 docker compose --profile mariadb up -d --build
 ```
 
