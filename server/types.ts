@@ -63,6 +63,8 @@ export interface PublicGroup {
   createdAt: string;
 }
 
+export type OidcClientSecretSource = 'env' | 'database' | 'none';
+
 export interface SsoConfig {
   enabled: boolean;
   protocol: 'oidc' | 'saml';
@@ -76,7 +78,14 @@ export interface SsoConfig {
   allowLocalFallback: boolean;
   demoIdpEnabled: boolean;
   updatedAt: string;
+  /** AES-256-GCM encrypted OIDC client secret stored at rest; stripped before API responses */
+  oidcClientSecretEnc?: string;
 }
+
+export type SsoConfigUpdatePatch = Partial<Omit<SsoConfig, 'oidcClientSecretEnc' | 'updatedAt'>> & {
+  oidcClientSecret?: string;
+  clearOidcClientSecret?: boolean;
+};
 
 export interface VaultPolicyConfig {
   kdfProfile: 'standard' | 'balanced' | 'high';

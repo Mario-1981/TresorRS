@@ -11,6 +11,7 @@ import type {
   ImportFormatHint,
   InitialGroupInput,
   MariaDbConfigInput,
+  OidcClientSecretSource,
   OutgoingShare,
   PublicGroup,
   PublicUser,
@@ -25,6 +26,7 @@ import type {
   SharesResponse,
   ShareTargetType,
   SsoConfig,
+  SsoConfigUpdatePayload,
   VaultCredentialsResponse,
   VaultEntryUpsertPayload,
   VaultImportPreview,
@@ -80,7 +82,7 @@ export const api = {
     seedDemoData: boolean;
     vaultPolicy?: Partial<VaultPolicyConfig>;
     initialGroups?: InitialGroupInput[];
-    ssoConfig?: Partial<SsoConfig>;
+    ssoConfig?: SsoConfigUpdatePayload;
   }) =>
     apiRequest<BootstrapResponse>('/api/auth/bootstrap', {
       method: 'POST',
@@ -444,17 +446,28 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
-  // SSO Config & Rust source
+  // SSO Config
   getSsoConfig: () =>
     apiRequest<{
       config: SsoConfig;
       oidcClientSecretConfigured: boolean;
+      oidcClientSecretSource: OidcClientSecretSource;
+      oidcClientSecretStoredInDb: boolean;
+      oidcClientSecretDecryptable: boolean;
+      persistenceConfigured: boolean;
       redirectUri: string;
       samlAcsUrl: string;
     }>('/api/sso/config'),
 
-  updateSsoConfig: (patch: Partial<SsoConfig>) =>
-    apiRequest<{ config: SsoConfig }>('/api/sso/config', {
+  updateSsoConfig: (patch: SsoConfigUpdatePayload) =>
+    apiRequest<{
+      config: SsoConfig;
+      oidcClientSecretConfigured: boolean;
+      oidcClientSecretSource: OidcClientSecretSource;
+      oidcClientSecretStoredInDb: boolean;
+      oidcClientSecretDecryptable: boolean;
+      persistenceConfigured: boolean;
+    }>('/api/sso/config', {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),

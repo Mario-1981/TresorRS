@@ -44,6 +44,8 @@ export interface AuthStatusResponse {
   sso: SsoPublicInfo;
 }
 
+export type OidcClientSecretSource = 'env' | 'database' | 'none';
+
 export interface SsoConfig {
   enabled: boolean;
   protocol: 'oidc' | 'saml';
@@ -58,6 +60,11 @@ export interface SsoConfig {
   demoIdpEnabled: boolean;
   updatedAt: string;
 }
+
+export type SsoConfigUpdatePayload = Partial<SsoConfig> & {
+  oidcClientSecret?: string;
+  clearOidcClientSecret?: boolean;
+};
 
 export interface VaultFolder {
   id: string;

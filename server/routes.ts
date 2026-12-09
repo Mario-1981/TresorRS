@@ -417,9 +417,15 @@ export function createApiRouter(): express.Router {
 
   router.get('/sso/config', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
     const baseUrl = getPublicBaseUrl(req);
+    const secretStatus = store.getOidcClientSecretStatus();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       config: store.getSsoConfig(),
-      oidcClientSecretConfigured: Boolean(process.env.OIDC_CLIENT_SECRET?.trim()),
+      oidcClientSecretConfigured: secretStatus.configured,
+      oidcClientSecretSource: secretStatus.source,
+      oidcClientSecretStoredInDb: secretStatus.storedInDb,
+      oidcClientSecretDecryptable: secretStatus.decryptable,
+      persistenceConfigured: hasPersistentEncryptionKey(),
       redirectUri: `${baseUrl}/api/sso/oidc/callback`,
       samlAcsUrl: `${baseUrl}/api/sso/saml/acs`,
     });
@@ -444,8 +450,19 @@ export function createApiRouter(): express.Router {
         autoProvisionUsers: typeof body.autoProvisionUsers === 'boolean' ? body.autoProvisionUsers : undefined,
         allowLocalFallback: typeof body.allowLocalFallback === 'boolean' ? body.allowLocalFallback : undefined,
         demoIdpEnabled: typeof body.demoIdpEnabled === 'boolean' ? body.demoIdpEnabled : undefined,
+        oidcClientSecret: typeof body.oidcClientSecret === 'string' ? body.oidcClientSecret : undefined,
+        clearOidcClientSecret: body.clearOidcClientSecret === true,
       });
-      res.json({ config: updated });
+      const secretStatus = store.getOidcClientSecretStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        config: updated,
+        oidcClientSecretConfigured: secretStatus.configured,
+        oidcClientSecretSource: secretStatus.source,
+        oidcClientSecretStoredInDb: secretStatus.storedInDb,
+        oidcClientSecretDecryptable: secretStatus.decryptable,
+        persistenceConfigured: hasPersistentEncryptionKey(),
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Speichern fehlgeschlagen' });
     }

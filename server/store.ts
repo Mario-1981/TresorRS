@@ -41,6 +41,7 @@ import {
   type DatabaseStatusDto,
   type GroupRecord,
   type MariaDbConfigInput,
+  type OidcClientSecretSource,
   type OutgoingShareDto,
   type PublicGroup,
   type PublicUser,
@@ -50,6 +51,7 @@ import {
   type ShareItemType,
   type ShareTargetType,
   type SsoConfig,
+  type SsoConfigUpdatePatch,
   type UserRecord,
   type UserRole,
   type VaultPolicyConfig,
@@ -417,7 +419,7 @@ class VaultStore {
     seedDemoData: boolean;
     vaultPolicy?: Partial<VaultPolicyConfig>;
     initialGroups?: Array<{ name: string; description: string; ssoGroupClaimValue: string }>;
-    ssoConfig?: Partial<SsoConfig>;
+    ssoConfig?: SsoConfigUpdatePatch;
     skipPolicyCheck?: boolean;
   }): Promise<UserRecord> {
     if (this.bootstrapLock || !this.needsBootstrap()) {
@@ -1406,12 +1408,67 @@ class VaultStore {
   }
 
   // SSO configuration & JIT user provisioning
-  getSsoConfig(): SsoConfig {
-    return { ...this.ssoConfig };
+  getSsoConfig(): Omit<SsoConfig, 'oidcClientSecretEnc'> {
+    const { oidcClientSecretEnc: _redacted, ...publicConfig } = this.ssoConfig;
+    return { ...publicConfig };
   }
 
-  async updateSsoConfig(patch: Partial<SsoConfig>): Promise<SsoConfig> {
-    this.ssoConfig = {
+  getOidcClientSecretStatus(): {
+    configured: boolean;
+    source: OidcClientSecretSource;
+    storedInDb: boolean;
+    decryptable: boolean;
+  } {
+    const hasEnv = Boolean(process.env.OIDC_CLIENT_SECRET?.trim());
+    const storedEnc = this.ssoConfig.oidcClientSecretEnc?.trim() || '';
+    const storedInDb = Boolean(storedEnc);
+    let decryptable = false;
+    if (storedInDb) {
+      try {
+        decryptable = decryptSecret(storedEnc).length > 0;
+      } catch {
+        decryptable = false;
+      }
+    }
+    if (hasEnv) {
+      return { configured: true, source: 'env', storedInDb, decryptable };
+    }
+    if (storedInDb && decryptable) {
+      return { configured: true, source: 'database', storedInDb: true, decryptable: true };
+    }
+    return { configured: false, source: 'none', storedInDb, decryptable };
+  }
+
+  getEffectiveOidcClientSecret(): string | null {
+    const envSecret = process.env.OIDC_CLIENT_SECRET?.trim();
+    if (envSecret) {
+      return envSecret;
+    }
+    const storedEnc = this.ssoConfig.oidcClientSecretEnc?.trim();
+    if (!storedEnc) {
+      return null;
+    }
+    try {
+      const plaintext = decryptSecret(storedEnc).trim();
+      return plaintext || null;
+    } catch {
+      return null;
+    }
+  }
+
+  async updateSsoConfig(patch: SsoConfigUpdatePatch): Promise<Omit<SsoConfig, 'oidcClientSecretEnc'>> {
+    let nextEncryptedSecret = this.ssoConfig.oidcClientSecretEnc;
+    if (patch.clearOidcClientSecret) {
+      nextEncryptedSecret = undefined;
+    } else if (typeof patch.oidcClientSecret === 'string' && patch.oidcClientSecret.trim().length > 0) {
+      const trimmedSecret = patch.oidcClientSecret.trim();
+      if (trimmedSecret.length > 1024) {
+        throw new Error('OIDC Client Secret darf maximal 1024 Zeichen lang sein');
+      }
+      nextEncryptedSecret = encryptSecret(trimmedSecret);
+    }
+
+    const nextConfig: SsoConfig = {
       ...this.ssoConfig,
       enabled: patch.enabled ?? this.ssoConfig.enabled,
       protocol: patch.protocol === 'saml' ? 'saml' : patch.protocol === 'oidc' ? 'oidc' : this.ssoConfig.protocol,
@@ -1426,6 +1483,13 @@ class VaultStore {
       demoIdpEnabled: patch.demoIdpEnabled ?? this.ssoConfig.demoIdpEnabled,
       updatedAt: new Date().toISOString(),
     };
+    if (nextEncryptedSecret) {
+      nextConfig.oidcClientSecretEnc = nextEncryptedSecret;
+    } else {
+      delete nextConfig.oidcClientSecretEnc;
+    }
+
+    this.ssoConfig = nextConfig;
     await this.getDb().saveSetting('sso_config', this.ssoConfig);
     return this.getSsoConfig();
   }

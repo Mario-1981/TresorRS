@@ -138,6 +138,7 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
   const [ssoProviderName, setSsoProviderName] = useState('Keycloak / Authentik SSO');
   const [ssoIssuerUrl, setSsoIssuerUrl] = useState('https://sso.unternehmen.example/realms/tresor');
   const [ssoClientId, setSsoClientId] = useState('tresor-rs-web');
+  const [ssoClientSecret, setSsoClientSecret] = useState('');
   const [ssoScopes, setSsoScopes] = useState('openid profile email groups');
   const [ssoGroupClaim, setSsoGroupClaim] = useState('groups');
   const [ssoAdminGroup, setSsoAdminGroup] = useState('tresor-admins');
@@ -272,6 +273,7 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
           providerName: ssoProviderName.trim(),
           issuerUrl: ssoIssuerUrl.trim(),
           clientId: ssoClientId.trim(),
+          ...(ssoClientSecret.trim() ? { oidcClientSecret: ssoClientSecret.trim() } : {}),
           scopes: ssoScopes.trim(),
           groupClaim: ssoGroupClaim.trim(),
           adminGroupValue: ssoAdminGroup.trim(),
@@ -1047,6 +1049,23 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                             />
                           </label>
                         </div>
+
+                        {ssoProtocol === 'oidc' && (
+                          <label className="block space-y-1">
+                            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                              OIDC Client Secret (optional, wird AES-256-GCM verschlüsselt gespeichert)
+                            </span>
+                            <input
+                              type="password"
+                              value={ssoClientSecret}
+                              onChange={(e) => setSsoClientSecret(e.target.value)}
+                              autoComplete="new-password"
+                              maxLength={1024}
+                              placeholder="Optionales Client Secret Ihres Identity Providers"
+                              className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                            />
+                          </label>
+                        )}
 
                         <div className="space-y-2 pt-2">
                           <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">

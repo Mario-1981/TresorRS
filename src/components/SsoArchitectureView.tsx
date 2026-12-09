@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, FolderSync, Save, ShieldCheck } from 'lucide-react';
+import { Check, Copy, Eye, EyeOff, FolderSync, Lock, Save, ShieldCheck, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { PublicUser, SsoConfig, VaultPolicyConfig } from '../types';
+import type { OidcClientSecretSource, PublicUser, SsoConfig, VaultPolicyConfig } from '../types';
 import { formatDateTime } from '../utils/password';
 
 interface SsoArchitectureViewProps {
@@ -17,6 +17,13 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
   // SSO Config state
   const [config, setConfig] = useState<SsoConfig | null>(null);
   const [secretConfigured, setSecretConfigured] = useState(false);
+  const [secretSource, setSecretSource] = useState<OidcClientSecretSource>('none');
+  const [secretStoredInDb, setSecretStoredInDb] = useState(false);
+  const [secretDecryptable, setSecretDecryptable] = useState(true);
+  const [persistenceConfigured, setPersistenceConfigured] = useState(true);
+  const [secretInput, setSecretInput] = useState('');
+  const [showSecretInput, setShowSecretInput] = useState(false);
+  const [clearingSecret, setClearingSecret] = useState(false);
   const [redirectUri, setRedirectUri] = useState('');
   const [samlAcsUrl, setSamlAcsUrl] = useState('');
   const [saving, setSaving] = useState(false);
@@ -35,6 +42,10 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
         const [ssoRes, policyRes] = await Promise.all([api.getSsoConfig(), api.getPolicy()]);
         setConfig(ssoRes.config);
         setSecretConfigured(ssoRes.oidcClientSecretConfigured);
+        setSecretSource(ssoRes.oidcClientSecretSource);
+        setSecretStoredInDb(ssoRes.oidcClientSecretStoredInDb);
+        setSecretDecryptable(ssoRes.oidcClientSecretDecryptable);
+        setPersistenceConfigured(ssoRes.persistenceConfigured);
         setRedirectUri(ssoRes.redirectUri);
         setSamlAcsUrl(ssoRes.samlAcsUrl);
         setPolicy(policyRes.policy);
@@ -69,13 +80,49 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
     setError(null);
     setNotice(null);
     try {
-      const res = await api.updateSsoConfig(config);
+      const trimmedSecret = secretInput.trim();
+      const res = await api.updateSsoConfig({
+        ...config,
+        ...(trimmedSecret ? { oidcClientSecret: trimmedSecret } : {}),
+      });
       setConfig(res.config);
-      setNotice('SSO-Konfiguration gespeichert.');
+      setSecretConfigured(res.oidcClientSecretConfigured);
+      setSecretSource(res.oidcClientSecretSource);
+      setSecretStoredInDb(res.oidcClientSecretStoredInDb);
+      setSecretDecryptable(res.oidcClientSecretDecryptable);
+      setPersistenceConfigured(res.persistenceConfigured);
+      setSecretInput('');
+      setShowSecretInput(false);
+      setNotice(
+        trimmedSecret
+          ? 'SSO-Konfiguration gespeichert und Client Secret mit AES-256-GCM verschlüsselt abgelegt.'
+          : 'SSO-Konfiguration gespeichert.'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Speichern fehlgeschlagen');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleClearStoredSecret = async () => {
+    setClearingSecret(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.updateSsoConfig({ clearOidcClientSecret: true });
+      setConfig(res.config);
+      setSecretConfigured(res.oidcClientSecretConfigured);
+      setSecretSource(res.oidcClientSecretSource);
+      setSecretStoredInDb(res.oidcClientSecretStoredInDb);
+      setSecretDecryptable(res.oidcClientSecretDecryptable);
+      setPersistenceConfigured(res.persistenceConfigured);
+      setSecretInput('');
+      setNotice('Gespeichertes OIDC Client Secret wurde aus der Datenbank entfernt.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Entfernen fehlgeschlagen');
+    } finally {
+      setClearingSecret(false);
     }
   };
 
@@ -362,21 +409,84 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
               </div>
             </div>
 
-            <div className="space-y-1">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Client Secret (<code className="font-mono">OIDC_CLIENT_SECRET</code>)
-              </span>
-              <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md text-xs">
-                {secretConfigured ? (
-                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                    Über Server-Umgebungsvariable konfiguriert
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="sso-oidc-client-secret"
+                  className="text-xs font-medium text-slate-600 dark:text-slate-400"
+                >
+                  Client Secret (<code className="font-mono">OIDC_CLIENT_SECRET</code>)
+                </label>
+                {secretStoredInDb && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearStoredSecret()}
+                    disabled={clearingSecret || saving}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:underline disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>{clearingSecret ? 'Entfernt…' : 'Gespeichertes Secret löschen'}</span>
+                  </button>
+                )}
+              </div>
+              <div className="relative flex items-center">
+                <input
+                  id="sso-oidc-client-secret"
+                  type={showSecretInput ? 'text' : 'password'}
+                  value={secretInput}
+                  onChange={(e) => setSecretInput(e.target.value)}
+                  autoComplete="new-password"
+                  maxLength={1024}
+                  placeholder={
+                    secretStoredInDb
+                      ? '•••••••••••• (verschlüsselt hinterlegt — leer lassen zum Beibehalten)'
+                      : 'Neues Client Secret eingeben (wird AES-256-GCM verschlüsselt)'
+                  }
+                  className="w-full pr-9 pl-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSecretInput((v) => !v)}
+                  aria-label={showSecretInput ? 'Eingabe verbergen' : 'Eingabe anzeigen'}
+                  className="absolute right-2 p-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+                >
+                  {showSecretInput ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+              <div className="text-[11px] leading-relaxed">
+                {secretSource === 'env' ? (
+                  <span className="text-emerald-700 dark:text-emerald-400 font-medium inline-flex items-center gap-1">
+                    <Lock className="w-3 h-3 shrink-0" />
+                    <span>
+                      Aktiv über Server-Umgebungsvariable <code className="font-mono">OIDC_CLIENT_SECRET</code> (hat
+                      Vorrang{secretStoredInDb ? '; DB-Wert zusätzlich verschlüsselt vorhanden' : ''})
+                    </span>
                   </span>
+                ) : secretSource === 'database' ? (
+                  <span className="text-emerald-700 dark:text-emerald-400 font-medium inline-flex items-center gap-1">
+                    <Lock className="w-3 h-3 shrink-0" />
+                    <span>Verschlüsselt in der Datenbank gespeichert (AES-256-GCM · wird nie im Klartext angezeigt)</span>
+                  </span>
+                ) : secretStoredInDb && !secretDecryptable ? (
+                  <span className="text-amber-700 dark:text-amber-400 font-medium">
+                    Gespeichertes Secret konnte mit dem aktuellen Schlüssel nicht entschlüsselt werden — bitte neu
+                    speichern und <code className="font-mono">VAULT_ENCRYPTION_KEY</code> dauerhaft setzen.
+                  </span>
+                ) : secretConfigured ? (
+                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">Konfiguriert</span>
                 ) : (
-                  <span className="text-slate-600 dark:text-slate-400">
-                    Nicht gesetzt (über Server-Secret <code className="font-mono">OIDC_CLIENT_SECRET</code> hinterlegen)
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Nicht gesetzt — hier eintragen (AES-256-GCM verschlüsselt) oder per Server-Umgebungsvariable{' '}
+                    <code className="font-mono">OIDC_CLIENT_SECRET</code> übergeben.
                   </span>
                 )}
               </div>
+              {!persistenceConfigured && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                  Hinweis: Setzen Sie <code className="font-mono">VAULT_ENCRYPTION_KEY</code> in der Server-Umgebung,
+                  damit verschlüsselte Secrets einen Container-Neustart überdauern.
+                </p>
+              )}
             </div>
           </div>
 
