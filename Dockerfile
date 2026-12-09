@@ -61,37 +61,39 @@ LABEL org.opencontainers.image.title="TresorRS" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.base.name="node:22-alpine"
 
-# tini als sauberer PID-1-Init-Prozess, TLS-Zertifikate & Zeitzonen
-RUN apk add --no-cache tini ca-certificates tzdata \
- && addgroup -g 1001 -S tresor \
- && adduser -u 1001 -S -G tresor -h /app tresor
+# tini (PID-1-Init), su-exec (PUID/PGID Privilege-Drop), TLS-Zertifikate & Zeitzonen
+RUN apk add --no-cache tini su-exec ca-certificates tzdata
 
 WORKDIR /app
 
-# Produktionsartefakte & reine Server-Abhängigkeiten kopieren
-COPY --from=runtime-deps --chown=tresor:tresor /runtime/package.json ./package.json
-COPY --from=runtime-deps --chown=tresor:tresor /runtime/node_modules ./node_modules
-COPY --from=builder --chown=tresor:tresor /app/dist ./dist
-COPY --from=builder --chown=tresor:tresor /app/server.ts ./server.ts
-COPY --from=builder --chown=tresor:tresor /app/server ./server
-COPY --from=builder --chown=tresor:tresor /app/rust-backend ./rust-backend
+# Produktionsartefakte & reine Server-Abhängigkeiten (read-only für beliebige PUID:PGID)
+COPY --from=runtime-deps /runtime/package.json ./package.json
+COPY --from=runtime-deps /runtime/node_modules ./node_modules
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/server.ts ./server.ts
+COPY --from=builder /app/server ./server
+COPY --from=builder /app/rust-backend ./rust-backend
 
-# Persistentes Datenverzeichnis für SQLite-DB & KDBX4-Tresore vorbereiten
-RUN mkdir -p /app/data/vaults /app/data/webdav-staging \
- && chown -R tresor:tresor /app/data
+# Entrypoint für PUID/PGID/TZ-Konfiguration installieren (CRLF-sicher)
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
+ && chmod 0755 /usr/local/bin/docker-entrypoint.sh \
+ && mkdir -p /app/data/vaults /app/data/webdav-staging \
+ && chown -R 1000:1000 /app/data
 
 ENV NODE_ENV=production \
     PORT=3000 \
+    PUID=1000 \
+    PGID=1000 \
+    TZ=UTC \
     DATA_DIR=/app/data \
     SQLITE_PATH=/app/data/tresor.db
 
 VOLUME ["/app/data"]
 EXPOSE 3000
 
-USER tresor
-
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/api/health || exit 1
 
-ENTRYPOINT ["/sbin/tini", "--"]
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "server.ts"]

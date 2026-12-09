@@ -13,6 +13,9 @@ services:
     environment:
       NODE_ENV: production
       PORT: "3000"
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Europe/Berlin}
       DATA_DIR: /app/data
       APP_URL: ${APP_URL:-http://localhost:3000}
       # Empfohlen: mindestens 32 zufällige Zeichen setzen (z. B. openssl rand -hex 32)

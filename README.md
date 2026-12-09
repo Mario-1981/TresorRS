@@ -45,6 +45,9 @@ docker run -d \
   --restart unless-stopped \
   -p 3000:3000 \
   -v tresor_data:/app/data \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ="Europe/Berlin" \
   -e APP_URL="https://tresor.example.com" \
   -e VAULT_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
   ghcr.io/<DEIN-GITHUB-USER>/<DEIN-REPO>:latest
@@ -67,6 +70,9 @@ services:
     environment:
       NODE_ENV: production
       PORT: "3000"
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Europe/Berlin}
       DATA_DIR: /app/data
       APP_URL: ${APP_URL:-http://localhost:3000}
       VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY:?Bitte VAULT_ENCRYPTION_KEY in .env setzen}
@@ -122,6 +128,9 @@ services:
     environment:
       NODE_ENV: production
       PORT: "3000"
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Europe/Berlin}
       DATA_DIR: /app/data
       APP_URL: ${APP_URL:-http://localhost:3000}
       VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY:?Bitte VAULT_ENCRYPTION_KEY in .env setzen}
@@ -230,6 +239,9 @@ Alle verfügbaren Variablen sind in [`.env.example`](.env.example) dokumentiert:
 
 | Variable | Standard | Beschreibung |
 | --- | --- | --- |
+| `PUID` | `1000` | Benutzer-ID (UID), unter der TresorRS im Docker-Container läuft und Dateien in `/app/data` anlegt |
+| `PGID` | `1000` | Gruppen-ID (GID), unter der TresorRS im Docker-Container läuft |
+| `TZ` | `UTC` (`Europe/Berlin` in Compose) | IANA-Zeitzone im Container (z. B. `Europe/Berlin`) |
 | `PORT` | `3000` | HTTP-Port des Servers |
 | `DATA_DIR` | `data` (`/app/data` in Docker) | Persistentes Verzeichnis für SQLite-DB und KDBX4-Tresore |
 | `APP_URL` | `http://localhost:3000` | Öffentliche URL (für WebDAV-Links & OIDC-Callbacks) |
@@ -260,7 +272,8 @@ Alle verfügbaren Variablen sind in [`.env.example`](.env.example) dokumentiert:
 .
 ├── .github/workflows/
 │   └── docker-alpine.yml   # GitHub Actions Multi-Arch Alpine-Build & GHCR-Publish
-├── Dockerfile              # Multi-Stage Alpine-Linux-Container (node:22-alpine, Non-Root)
+├── Dockerfile              # Multi-Stage Alpine-Linux-Container (node:22-alpine, PUID/PGID/TZ)
+├── docker-entrypoint.sh    # Container-Entrypoint für PUID, PGID, TZ & su-exec Privilege-Drop
 ├── docker-compose.yml      # Compose-Setup inkl. optionalem MariaDB-Profil
 ├── LICENSE                 # MIT-Lizenz
 ├── .env.example            # Vorlage für Umgebungsvariablen
