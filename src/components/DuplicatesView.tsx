@@ -21,6 +21,7 @@ import {
   isSafeHttpUrl,
 } from '../utils/password';
 import { EntryEditorModal } from './EntryEditorModal';
+import { getFolderSubtreeIds } from '../utils/folders';
 
 interface DuplicatesViewProps {
   vault: VaultPayload | null;
@@ -116,9 +117,12 @@ export function DuplicatesView({
 
   const filteredGroups = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const subtreeIds =
+      vault && folderFilter !== 'all' ? getFolderSubtreeIds(vault.folders, folderFilter) : null;
     return allDuplicateGroups.filter((group) => {
       const folderMatch =
-        folderFilter === 'all' || group.entries.some((e) => e.folderId === folderFilter);
+        folderFilter === 'all' ||
+        group.entries.some((e) => (subtreeIds ? subtreeIds.has(e.folderId) : e.folderId === folderFilter));
       if (!folderMatch) return false;
       if (!q) return true;
       return group.entries.some(
@@ -129,7 +133,7 @@ export function DuplicatesView({
           e.folderName.toLowerCase().includes(q)
       );
     });
-  }, [allDuplicateGroups, search, folderFilter]);
+  }, [allDuplicateGroups, search, folderFilter, vault]);
 
   const totalAffectedEntries = useMemo(
     () => allDuplicateGroups.reduce((sum, g) => sum + g.entries.length, 0),
@@ -340,7 +344,7 @@ export function DuplicatesView({
                 <option value="all">Alle Ordner</option>
                 {vault.folders.map((f) => (
                   <option key={f.id} value={f.id}>
-                    {f.name}
+                    {f.path}
                   </option>
                 ))}
               </select>

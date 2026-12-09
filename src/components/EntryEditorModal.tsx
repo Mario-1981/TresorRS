@@ -476,7 +476,7 @@ export function EntryEditorModal({
                     >
                       {personalFolders.map((f) => (
                         <option key={f.id} value={f.id}>
-                          {f.name}
+                          {f.path}
                         </option>
                       ))}
                     </select>

@@ -10,6 +10,7 @@ import {
   type ShareTargetType,
   type VaultPayload,
 } from '../types';
+import { getFolderAncestorIds, getFolderSubtreeIds } from '../utils/folders';
 
 interface ShareItemModalProps {
   vault: VaultPayload;
@@ -90,8 +91,9 @@ export function ShareItemModal({
       const found = vault.entries.find((e) => e.id === sourceItemId);
       return found ? [found] : [];
     }
-    return vault.entries.filter((e) => e.folderId === sourceItemId);
-  }, [vault.entries, itemType, sourceItemId]);
+    const subtreeIds = getFolderSubtreeIds(vault.folders, sourceItemId);
+    return vault.entries.filter((e) => subtreeIds.has(e.folderId));
+  }, [vault.entries, vault.folders, itemType, sourceItemId]);
 
   const singleEntry = itemType === 'entry' ? sourceEntries[0] || null : null;
 
@@ -123,21 +125,22 @@ export function ShareItemModal({
     return { userIds, groupIds };
   }, [existingShares, itemType, sourceItemId]);
 
-  // Also detect if an entry's parent folder is already shared with the chosen recipient
+  // Also detect if an entry's parent or ancestor folder is already shared with the chosen recipient
   const inheritedFolderShareForRecipient = useMemo(() => {
     if (isEditing || matchingExistingShare || itemType !== 'entry' || !singleEntry || !targetId) {
       return null;
     }
+    const folderChain = [singleEntry.folderId, ...getFolderAncestorIds(vault.folders, singleEntry.folderId)];
     return (
       existingShares.find(
         (s) =>
           s.itemType === 'folder' &&
-          s.sourceItemId === singleEntry.folderId &&
+          folderChain.includes(s.sourceItemId) &&
           s.targetType === targetType &&
           s.targetId === targetId
       ) || null
     );
-  }, [isEditing, matchingExistingShare, itemType, singleEntry, targetType, targetId, existingShares]);
+  }, [isEditing, matchingExistingShare, itemType, singleEntry, targetType, targetId, existingShares, vault.folders]);
 
   // Whenever source/recipient changes in create mode, load existing share settings or reset to defaults
   useEffect(() => {
@@ -340,7 +343,7 @@ export function ShareItemModal({
       const sourceName =
         itemType === 'entry'
           ? vault.entries.find((en) => en.id === sourceItemId)?.title || 'Eintrag'
-          : vault.folders.find((f) => f.id === sourceItemId)?.name || 'Ordner';
+          : vault.folders.find((f) => f.id === sourceItemId)?.path || 'Ordner';
       const recipientName =
         targetType === 'user'
           ? directory?.users.find((u) => u.id === targetId)?.displayName || 'Benutzer'
@@ -524,8 +527,8 @@ export function ShareItemModal({
                       ) : (
                         vault.folders.map((folder) => (
                           <option key={folder.id} value={folder.id}>
-                            {folder.name} ({folder.entryCount}{' '}
-                            {folder.entryCount === 1 ? 'Eintrag' : 'Einträge'})
+                            {folder.path} ({folder.totalEntryCount}{' '}
+                            {folder.totalEntryCount === 1 ? 'Eintrag' : 'Einträge'})
                           </option>
                         ))
                       )}

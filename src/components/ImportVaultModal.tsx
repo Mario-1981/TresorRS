@@ -574,7 +574,7 @@ export function ImportVaultModal({ folders, onClose, onImported }: ImportVaultMo
                           <option value="__new__">+ Neuen Ordner erstellen</option>
                           {folders.map((f) => (
                             <option key={f.id} value={f.id}>
-                              {f.name}
+                              {f.path}
                             </option>
                           ))}
                         </select>
@@ -686,7 +686,7 @@ export function ImportVaultModal({ folders, onClose, onImported }: ImportVaultMo
                                     ? item.folder
                                     : targetFolderChoice === '__new__'
                                       ? newFolderName.trim() || 'Importiert'
-                                      : folders.find((f) => f.id === targetFolderChoice)?.name || 'Zielordner'}
+                                      : folders.find((f) => f.id === targetFolderChoice)?.path || 'Zielordner'}
                                 </td>
                                 <td className="py-2 px-3 font-mono text-[11px] whitespace-nowrap">
                                   {item.isDuplicate ? (

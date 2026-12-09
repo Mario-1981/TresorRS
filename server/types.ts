@@ -96,8 +96,13 @@ export interface VaultPolicyConfig {
 
 export interface VaultFolderDto {
   id: string;
+  parentId: string | null;
   name: string;
+  path: string;
+  depth: number;
   entryCount: number;
+  totalEntryCount: number;
+  childFolderCount: number;
   isRoot: boolean;
 }
 

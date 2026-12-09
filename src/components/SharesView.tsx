@@ -516,7 +516,7 @@ export function SharesView({
                               </option>
                               {vault?.folders.map((folder) => (
                                 <option key={folder.id} value={folder.id}>
-                                  Bestehender Ordner: {folder.name}
+                                  Bestehender Ordner: {folder.path}
                                 </option>
                               ))}
                             </select>

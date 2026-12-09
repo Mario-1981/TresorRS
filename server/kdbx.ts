@@ -921,30 +921,63 @@ export function extractVaultData(
   const folders: VaultFolderDto[] = [];
   const entries: VaultEntryDto[] = [];
 
-  const collectGroup = (group: KdbxTypes.KdbxGroup, isRoot: boolean) => {
+  const countSubtreeEntries = (group: KdbxTypes.KdbxGroup): number => {
+    let total = group.entries.length;
+    for (const child of group.groups) {
+      if (recycleBinId && child.uuid.id === recycleBinId) continue;
+      total += countSubtreeEntries(child);
+    }
+    return total;
+  };
+
+  const collectGroup = (
+    group: KdbxTypes.KdbxGroup,
+    isRoot: boolean,
+    parentId: string | null,
+    depth: number,
+    parentPath: string
+  ) => {
     if (recycleBinId && group.uuid.id === recycleBinId) {
       return;
     }
     const groupName = group.name || 'Tresor';
     const displayFolderName = isRoot ? 'Allgemein' : groupName;
+    const folderPath = isRoot
+      ? 'Allgemein'
+      : parentPath
+        ? `${parentPath} / ${displayFolderName}`
+        : displayFolderName;
+    const activeChildren = group.groups.filter((c) => !recycleBinId || c.uuid.id !== recycleBinId);
+    const totalEntryCount = isRoot ? group.entries.length : countSubtreeEntries(group);
 
     folders.push({
       id: group.uuid.id,
+      parentId: isRoot ? null : parentId,
       name: displayFolderName,
+      path: folderPath,
+      depth,
       entryCount: group.entries.length,
+      totalEntryCount,
+      childFolderCount: isRoot ? 0 : activeChildren.length,
       isRoot,
     });
 
     for (const entry of group.entries) {
-      entries.push(buildVaultEntryDto(entry, group.uuid.id, displayFolderName, modifiedAt, false));
+      entries.push(buildVaultEntryDto(entry, group.uuid.id, folderPath, modifiedAt, false));
     }
 
-    for (const child of group.groups) {
-      collectGroup(child, false);
+    for (const child of activeChildren) {
+      collectGroup(
+        child,
+        false,
+        group.uuid.id,
+        isRoot ? 0 : depth + 1,
+        isRoot ? '' : folderPath
+      );
     }
   };
 
-  collectGroup(root, true);
+  collectGroup(root, true, null, 0, '');
   entries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
   // Collect real KDBX4 Recycle Bin entries & deleted subfolders
@@ -1444,10 +1477,46 @@ export function emptyKdbxRecycleBin(db: KdbxTypes.Kdbx): {
   return { deletedEntries, deletedFolders };
 }
 
-export function createKdbxFolder(db: KdbxTypes.Kdbx, name: string): string {
+function hasSiblingWithName(
+  parent: KdbxTypes.KdbxGroup,
+  name: string,
+  excludeFolderId?: string,
+  recycleBinId?: string
+): boolean {
+  const lower = name.trim().toLowerCase();
+  return parent.groups.some((child) => {
+    if (recycleBinId && child.uuid.id === recycleBinId) return false;
+    if (excludeFolderId && child.uuid.id === excludeFolderId) return false;
+    return (child.name || '').trim().toLowerCase() === lower;
+  });
+}
+
+export function createKdbxFolder(
+  db: KdbxTypes.Kdbx,
+  name: string,
+  parentFolderId?: string | null
+): string {
   const root = db.getDefaultGroup();
+  const recycleBinId = db.meta.recycleBinUuid?.id;
   const trimmed = name.trim();
-  const group = db.createGroup(root, trimmed);
+  if (!trimmed || trimmed.length > 64) {
+    throw new Error('Ordnername muss zwischen 1 und 64 Zeichen lang sein');
+  }
+
+  let parentGroup: KdbxTypes.KdbxGroup = root;
+  if (parentFolderId && parentFolderId.trim()) {
+    const candidate = findGroupById(root, parentFolderId.trim());
+    if (!candidate || isGroupInsideRecycleBin(db, candidate)) {
+      throw new Error('Übergeordneter Ordner wurde nicht gefunden');
+    }
+    parentGroup = candidate;
+  }
+
+  if (hasSiblingWithName(parentGroup, trimmed, undefined, recycleBinId)) {
+    throw new Error(`Ein Ordner mit dem Namen „${trimmed}“ existiert auf dieser Ebene bereits`);
+  }
+
+  const group = db.createGroup(parentGroup, trimmed);
   return group.uuid.id;
 }
 
@@ -1468,34 +1537,59 @@ function collectGroupEntriesRecursive(group: KdbxTypes.KdbxGroup, out: KdbxTypes
   }
 }
 
-export function renameKdbxFolder(db: KdbxTypes.Kdbx, folderId: string, newName: string): boolean {
+export function updateKdbxFolder(
+  db: KdbxTypes.Kdbx,
+  folderId: string,
+  input: { name?: string; parentFolderId?: string | null }
+): { updated: boolean; name: string; parentId: string } {
   const root = db.getDefaultGroup();
   const recycleBinId = db.meta.recycleBinUuid?.id;
   if (root.uuid.id === folderId || (recycleBinId && recycleBinId === folderId)) {
-    return false;
+    return { updated: false, name: '', parentId: '' };
   }
   const group = findGroupById(root, folderId);
   if (!group || isGroupInsideRecycleBin(db, group)) {
-    return false;
+    return { updated: false, name: '', parentId: '' };
   }
-  const trimmed = newName.trim();
-  if (!trimmed || trimmed.length > 64) {
+
+  const nextName =
+    input.name !== undefined ? input.name.trim() : (group.name || '').trim();
+  if (!nextName || nextName.length > 64) {
     throw new Error('Ordnername muss zwischen 1 und 64 Zeichen lang sein');
   }
-  const lower = trimmed.toLowerCase();
-  const checkDuplicate = (g: KdbxTypes.KdbxGroup, isRoot: boolean): boolean => {
-    if (recycleBinId && g.uuid.id === recycleBinId) return false;
-    if (!isRoot && g.uuid.id !== folderId && (g.name || '').trim().toLowerCase() === lower) {
-      return true;
+
+  let targetParent: KdbxTypes.KdbxGroup = group.parentGroup || root;
+  if (input.parentFolderId !== undefined) {
+    if (input.parentFolderId === null || input.parentFolderId === '') {
+      targetParent = root;
+    } else {
+      const candidate = findGroupById(root, input.parentFolderId.trim());
+      if (!candidate || isGroupInsideRecycleBin(db, candidate)) {
+        throw new Error('Ziel-Überordner wurde nicht gefunden');
+      }
+      if (isGroupDescendant(group, candidate.uuid.id)) {
+        throw new Error(
+          'Ein Ordner kann nicht in sich selbst oder einen eigenen Unterordner verschoben werden'
+        );
+      }
+      targetParent = candidate;
     }
-    return g.groups.some((child) => checkDuplicate(child, false));
-  };
-  if (checkDuplicate(root, true)) {
-    throw new Error(`Ein Ordner mit dem Namen „${trimmed}“ existiert bereits`);
   }
-  group.name = trimmed;
+
+  if (hasSiblingWithName(targetParent, nextName, folderId, recycleBinId)) {
+    throw new Error(`Ein Ordner mit dem Namen „${nextName}“ existiert auf dieser Ebene bereits`);
+  }
+
+  if (group.parentGroup?.uuid.id !== targetParent.uuid.id) {
+    db.move(group, targetParent);
+  }
+  group.name = nextName;
   group.times.update();
-  return true;
+  return { updated: true, name: nextName, parentId: targetParent.uuid.id };
+}
+
+export function renameKdbxFolder(db: KdbxTypes.Kdbx, folderId: string, newName: string): boolean {
+  return updateKdbxFolder(db, folderId, { name: newName }).updated;
 }
 
 export function deleteKdbxFolder(
@@ -1629,9 +1723,22 @@ export function resolveKdbxShareSource(
   }
   const folder = payload.folders.find((f) => f.id === sourceItemId);
   if (!folder) return null;
-  const folderEntries = payload.entries.filter((e) => e.folderId === sourceItemId);
+  const includedIds = new Set<string>([sourceItemId]);
+  if (!folder.isRoot) {
+    let added = true;
+    while (added) {
+      added = false;
+      for (const candidate of payload.folders) {
+        if (!includedIds.has(candidate.id) && candidate.parentId && includedIds.has(candidate.parentId)) {
+          includedIds.add(candidate.id);
+          added = true;
+        }
+      }
+    }
+  }
+  const folderEntries = payload.entries.filter((e) => includedIds.has(e.folderId));
   return {
-    label: folder.name || 'Freigegebener Ordner',
+    label: folder.path || folder.name || 'Freigegebener Ordner',
     entries: sharedFields
       ? folderEntries.map((e) => filterVaultEntryByShareFields(e, sharedFields))
       : folderEntries,

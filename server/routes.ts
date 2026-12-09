@@ -31,6 +31,7 @@ import {
   restoreKdbxFolder,
   sanitizeAttachmentName,
   serializeKdbx,
+  updateKdbxFolder,
   upsertKdbxEntry,
   validateKdbx4Magic,
   validateKdbxAnyMagic,
@@ -1083,6 +1084,10 @@ export function createApiRouter(): express.Router {
     try {
       const user = req.authUser!;
       const name = String(req.body?.name || '').trim();
+      const parentFolderId =
+        typeof req.body?.parentFolderId === 'string' && req.body.parentFolderId.trim()
+          ? req.body.parentFolderId.trim()
+          : null;
       if (!name || name.length > 64) {
         res.status(400).json({ error: 'Ordnername muss zwischen 1 und 64 Zeichen lang sein' });
         return;
@@ -1090,7 +1095,7 @@ export function createApiRouter(): express.Router {
       const kdbxPassword = store.getUserKdbxPassword(user.id);
       const bytes = await store.readVaultBytes(user.id);
       const db = await openKdbxBuffer(bytes, kdbxPassword);
-      const folderId = createKdbxFolder(db, name);
+      const folderId = createKdbxFolder(db, name, parentFolderId);
       const nextBytes = await serializeKdbx(db);
       const meta = await store.writeVaultBytes(user.id, nextBytes, false);
       const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
@@ -1104,26 +1109,42 @@ export function createApiRouter(): express.Router {
     try {
       const user = req.authUser!;
       const folderId = String(req.params.folderId || '');
-      const name = String(req.body?.name || '').trim();
-      if (!name || name.length > 64) {
+      const hasName = req.body?.name !== undefined;
+      const name = hasName ? String(req.body?.name || '').trim() : undefined;
+      if (hasName && (!name || name.length > 64)) {
         res.status(400).json({ error: 'Ordnername muss zwischen 1 und 64 Zeichen lang sein' });
+        return;
+      }
+      const hasParent = req.body?.parentFolderId !== undefined;
+      const parentFolderId = hasParent
+        ? typeof req.body.parentFolderId === 'string' && req.body.parentFolderId.trim()
+          ? req.body.parentFolderId.trim()
+          : null
+        : undefined;
+      if (!hasName && !hasParent) {
+        res.status(400).json({ error: 'Ordnername oder übergeordneter Ordner erforderlich' });
         return;
       }
       const kdbxPassword = store.getUserKdbxPassword(user.id);
       const bytes = await store.readVaultBytes(user.id);
       const db = await openKdbxBuffer(bytes, kdbxPassword);
-      const renamed = renameKdbxFolder(db, folderId, name);
-      if (!renamed) {
+      const result = updateKdbxFolder(db, folderId, { name, parentFolderId });
+      if (!result.updated) {
         res.status(404).json({ error: 'Ordner nicht gefunden oder geschützter Stammordner' });
         return;
       }
       const nextBytes = await serializeKdbx(db);
       const meta = await store.writeVaultBytes(user.id, nextBytes, false);
-      const updatedShareCount = await store.syncRenamedFolderShares(user.id, folderId, name);
       const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+      const updatedFolder = payload.folders.find((f) => f.id === folderId);
+      const updatedShareCount = await store.syncRenamedFolderShares(
+        user.id,
+        folderId,
+        updatedFolder?.path || result.name
+      );
       res.json({ folderId, vault: payload, updatedShareCount });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Ordner konnte nicht umbenannt werden' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Ordner konnte nicht aktualisiert werden' });
     }
   });
 

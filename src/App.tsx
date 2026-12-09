@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   Database,
   Folder,
+  FolderPlus,
   FolderSync,
   KeyRound,
   Lock,
@@ -19,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, setAuthToken } from './api';
+import { getFolderAncestorIds, getFolderSubtreeIds } from './utils/folders';
 import { AuthView } from './components/AuthView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { DatabaseView } from './components/DatabaseView';
@@ -59,9 +63,26 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [passwordPolicyWarning, setPasswordPolicyWarning] = useState(false);
-  const [folderModal, setFolderModal] = useState<{ mode: 'edit' | 'delete'; folder: VaultFolder } | null>(null);
+  const [folderModal, setFolderModal] = useState<
+    | { mode: 'create'; parentFolderId?: string | null }
+    | { mode: 'edit' | 'delete'; folder: VaultFolder }
+    | null
+  >(null);
+  const [collapsedFolderIds, setCollapsedFolderIds] = useState<Set<string>>(() => new Set());
   const [ssoAuthError, setSsoAuthError] = useState<string | null>(null);
   const [exchangingSso, setExchangingSso] = useState(false);
+
+  const toggleFolderCollapse = useCallback((folderId: string) => {
+    setCollapsedFolderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) {
+        next.delete(folderId);
+      } else {
+        next.add(folderId);
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -270,7 +291,7 @@ export default function App() {
       ? 'Alle Einträge'
       : selectedFolderId === 'trash'
         ? 'Papierkorb'
-        : vault?.folders.find((f) => f.id === selectedFolderId)?.name || 'Alle Einträge';
+        : vault?.folders.find((f) => f.id === selectedFolderId)?.path || 'Alle Einträge';
 
   const navItems: Array<{
     id: SectionId;
@@ -351,8 +372,22 @@ export default function App() {
         {/* Vault Folder Tree */}
         {vault && (
           <div className="space-y-1.5 pt-4 border-t border-slate-200 dark:border-slate-800">
-            <div className="px-3 text-xs font-medium text-slate-500 dark:text-slate-400">
-              KDBX4-Ordner
+            <div className="px-3 flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                KDBX4-Ordner
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setFolderModal({ mode: 'create', parentFolderId: null });
+                  setMobileMenuOpen(false);
+                }}
+                title="Neuen Ordner anlegen"
+                aria-label="Neuen Ordner anlegen"
+                className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded transition-colors"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+              </button>
             </div>
             <button
               type="button"
@@ -376,100 +411,155 @@ export default function App() {
               </span>
             </button>
 
-            {vault.folders.map((folder) => {
-              const active = activeSection === 'vault' && selectedFolderId === folder.id;
-              const folderDirectShares = outgoingShares.filter(
-                (s) => s.itemType === 'folder' && s.sourceItemId === folder.id
-              );
-              const folderEntryIds = new Set(
-                vault.entries.filter((e) => e.folderId === folder.id).map((e) => e.id)
-              );
-              const sharedEntryCountInFolder = new Set(
-                outgoingShares
-                  .filter((s) => s.itemType === 'entry' && folderEntryIds.has(s.sourceItemId))
-                  .map((s) => s.sourceItemId)
-              ).size;
-              const folderShareTitle =
-                folderDirectShares.length > 0
-                  ? `Ordner geteilt mit ${folderDirectShares
-                      .map((s) => (s.targetType === 'group' ? `Gruppe: ${s.targetName}` : s.targetName))
-                      .join(', ')}`
-                  : sharedEntryCountInFolder > 0
-                    ? `${sharedEntryCountInFolder} geteilte ${
-                        sharedEntryCountInFolder === 1 ? 'Eintrag' : 'Einträge'
-                      } in diesem Ordner`
-                    : undefined;
+            {(() => {
+              const FOLDER_DEPTH_PADDING = ['pl-0', 'pl-3.5', 'pl-7', 'pl-10', 'pl-12', 'pl-14'] as const;
+              const hasAnySubfolders = vault.folders.some((f) => f.childFolderCount > 0);
+              return vault.folders.map((folder) => {
+                const ancestors = getFolderAncestorIds(vault.folders, folder.id);
+                if (ancestors.some((ancestorId) => collapsedFolderIds.has(ancestorId))) {
+                  return null;
+                }
+                const hasChildren = folder.childFolderCount > 0;
+                const isCollapsed = collapsedFolderIds.has(folder.id);
+                const depthIndent = FOLDER_DEPTH_PADDING[Math.min(folder.depth, FOLDER_DEPTH_PADDING.length - 1)];
 
-              return (
-                <div
-                  key={folder.id}
-                  className={`group flex items-center gap-1 rounded-md transition-colors ${
-                    active
-                      ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    title={folderShareTitle}
-                    onClick={() => {
-                      setActiveSection('vault');
-                      setSelectedFolderId(folder.id);
-                      setMobileMenuOpen(false);
-                    }}
-                    className="flex-1 min-w-0 flex items-center justify-between gap-2 pl-3 pr-1.5 py-2 lg:py-1.5 text-xs text-left"
+                const active = activeSection === 'vault' && selectedFolderId === folder.id;
+                const subtreeIds = getFolderSubtreeIds(vault.folders, folder.id);
+                const folderDirectShares = outgoingShares.filter(
+                  (s) => s.itemType === 'folder' && s.sourceItemId === folder.id
+                );
+                const folderEntryIds = new Set(
+                  vault.entries.filter((e) => subtreeIds.has(e.folderId)).map((e) => e.id)
+                );
+                const sharedEntryCountInFolder = new Set(
+                  outgoingShares
+                    .filter((s) => s.itemType === 'entry' && folderEntryIds.has(s.sourceItemId))
+                    .map((s) => s.sourceItemId)
+                ).size;
+                const folderShareTitle =
+                  folderDirectShares.length > 0
+                    ? `Ordner geteilt mit ${folderDirectShares
+                        .map((s) => (s.targetType === 'group' ? `Gruppe: ${s.targetName}` : s.targetName))
+                        .join(', ')}`
+                    : sharedEntryCountInFolder > 0
+                      ? `${sharedEntryCountInFolder} geteilte ${
+                          sharedEntryCountInFolder === 1 ? 'Eintrag' : 'Einträge'
+                        } in diesem Ordner`
+                      : folder.path;
+
+                return (
+                  <div
+                    key={folder.id}
+                    className={`group flex items-center gap-0.5 rounded-md transition-colors ${depthIndent} ${
+                      active
+                        ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                    }`}
                   >
-                    <span className="flex items-center gap-2 min-w-0 truncate">
-                      <Folder className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">{folder.name}</span>
-                    </span>
-                    <span className="flex items-center gap-1.5 shrink-0">
-                      {(folderDirectShares.length > 0 || sharedEntryCountInFolder > 0) && (
-                        <Share2
-                          className={`w-3 h-3 shrink-0 ${
-                            folderDirectShares.length > 0
-                              ? 'text-blue-700 dark:text-blue-400'
-                              : 'text-slate-400 dark:text-slate-500'
-                          }`}
-                          aria-label={folderShareTitle}
-                        />
-                      )}
-                      <span className="font-mono tabular-nums text-[11px] text-slate-400">
-                        {folder.entryCount}
+                    {hasChildren ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleFolderCollapse(folder.id)}
+                        aria-label={
+                          isCollapsed
+                            ? `Unterordner von ${folder.name} aufklappen`
+                            : `Unterordner von ${folder.name} einklappen`
+                        }
+                        aria-expanded={!isCollapsed}
+                        className="ml-1 p-1 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 rounded shrink-0"
+                      >
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3 h-3" />
+                        ) : (
+                          <ChevronDown className="w-3 h-3" />
+                        )}
+                      </button>
+                    ) : hasAnySubfolders ? (
+                      <span className="ml-1 w-5 shrink-0" aria-hidden="true" />
+                    ) : null}
+                    <button
+                      type="button"
+                      title={folderShareTitle}
+                      onClick={() => {
+                        setActiveSection('vault');
+                        setSelectedFolderId(folder.id);
+                        setMobileMenuOpen(false);
+                      }}
+                      className={`flex-1 min-w-0 flex items-center justify-between gap-1.5 ${
+                        hasAnySubfolders ? 'pl-1' : 'pl-3'
+                      } pr-1.5 py-2 lg:py-1.5 text-xs text-left`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0 truncate">
+                        <Folder className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{folder.name}</span>
                       </span>
-                    </span>
-                  </button>
-                  {!folder.isRoot && (
-                    <div className="flex items-center pr-1 shrink-0 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100 transition-opacity">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFolderModal({ mode: 'edit', folder });
-                          setMobileMenuOpen(false);
-                        }}
-                        title={`Ordner „${folder.name}“ bearbeiten`}
-                        aria-label={`Ordner ${folder.name} bearbeiten`}
-                        className="p-1.5 lg:p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white rounded transition-colors"
-                      >
-                        <Pencil className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFolderModal({ mode: 'delete', folder });
-                          setMobileMenuOpen(false);
-                        }}
-                        title={`Ordner „${folder.name}“ löschen`}
-                        aria-label={`Ordner ${folder.name} löschen`}
-                        className="p-1.5 lg:p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded transition-colors"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {(folderDirectShares.length > 0 || sharedEntryCountInFolder > 0) && (
+                          <Share2
+                            className={`w-3 h-3 shrink-0 ${
+                              folderDirectShares.length > 0
+                                ? 'text-blue-700 dark:text-blue-400'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                            aria-label={folderShareTitle}
+                          />
+                        )}
+                        <span
+                          className="font-mono tabular-nums text-[11px] text-slate-400"
+                          title={
+                            folder.totalEntryCount !== folder.entryCount
+                              ? `${folder.entryCount} direkt · ${folder.totalEntryCount} inkl. Unterordner`
+                              : undefined
+                          }
+                        >
+                          {folder.totalEntryCount}
+                        </span>
+                      </span>
+                    </button>
+                    {!folder.isRoot && (
+                      <div className="flex items-center pr-1 shrink-0 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100 transition-opacity">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFolderModal({ mode: 'create', parentFolderId: folder.id });
+                            setMobileMenuOpen(false);
+                          }}
+                          title={`Unterordner in „${folder.name}“ anlegen`}
+                          aria-label={`Unterordner in ${folder.name} anlegen`}
+                          className="p-1.5 lg:p-1 text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 rounded transition-colors"
+                        >
+                          <FolderPlus className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFolderModal({ mode: 'edit', folder });
+                            setMobileMenuOpen(false);
+                          }}
+                          title={`Ordner „${folder.name}“ bearbeiten oder verschieben`}
+                          aria-label={`Ordner ${folder.name} bearbeiten`}
+                          className="p-1.5 lg:p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white rounded transition-colors"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFolderModal({ mode: 'delete', folder });
+                            setMobileMenuOpen(false);
+                          }}
+                          title={`Ordner „${folder.name}“ löschen`}
+                          aria-label={`Ordner ${folder.name} löschen`}
+                          className="p-1.5 lg:p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded transition-colors"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              });
+            })()}
 
             <div className="pt-1.5 mt-1.5 border-t border-slate-200 dark:border-slate-800">
               <button
@@ -671,6 +761,9 @@ export default function App() {
               onSharesChanged={() => void loadOutgoingShares()}
               onOpenWebDav={() => setActiveSection('webdav')}
               onOpenShares={() => setActiveSection('shares')}
+              onCreateFolder={(parentFolderId) =>
+                setFolderModal({ mode: 'create', parentFolderId: parentFolderId ?? null })
+              }
               onEditFolder={(folder) => setFolderModal({ mode: 'edit', folder })}
               onDeleteFolder={(folder) => setFolderModal({ mode: 'delete', folder })}
               createModalRequestNonce={createEntryNonce}
@@ -797,42 +890,78 @@ export default function App() {
       {folderModal && vault && (
         <FolderManageModal
           mode={folderModal.mode}
-          folder={folderModal.folder}
+          folder={folderModal.mode === 'create' ? null : folderModal.folder}
+          initialParentFolderId={folderModal.mode === 'create' ? folderModal.parentFolderId ?? null : null}
           allFolders={vault.folders}
           folderShareCount={
-            outgoingShares.filter(
-              (s) => s.itemType === 'folder' && s.sourceItemId === folderModal.folder.id
-            ).length
+            folderModal.mode === 'create'
+              ? 0
+              : outgoingShares.filter(
+                  (s) => s.itemType === 'folder' && s.sourceItemId === folderModal.folder.id
+                ).length
           }
           onClose={() => setFolderModal(null)}
-          onRenamed={(updatedVault, _folderId, newName, updatedShareCount) => {
+          onCreated={(updatedVault, folderId, folderPath) => {
             setVault(updatedVault);
+            setActiveSection('vault');
+            setSelectedFolderId(folderId);
+            const ancestorsToExpand = getFolderAncestorIds(updatedVault.folders, folderId);
+            if (ancestorsToExpand.length > 0) {
+              setCollapsedFolderIds((prev) => {
+                const next = new Set(prev);
+                for (const id of ancestorsToExpand) next.delete(id);
+                return next;
+              });
+            }
+            setFolderModal(null);
+            setBannerNotice(`Ordner „${folderPath}“ wurde angelegt.`);
+          }}
+          onUpdated={(updatedVault, folderId, folderPath, updatedShareCount, moved, renamed) => {
+            setVault(updatedVault);
+            const ancestorsToExpand = getFolderAncestorIds(updatedVault.folders, folderId);
+            if (ancestorsToExpand.length > 0) {
+              setCollapsedFolderIds((prev) => {
+                const next = new Set(prev);
+                for (const id of ancestorsToExpand) next.delete(id);
+                return next;
+              });
+            }
             setFolderModal(null);
             if (updatedShareCount > 0) {
               void loadOutgoingShares();
             }
-            setBannerNotice(`Ordner wurde in „${newName}“ umbenannt.`);
+            if (moved && renamed) {
+              setBannerNotice(`Ordner wurde umbenannt und nach „${folderPath}“ verschoben.`);
+            } else if (moved) {
+              setBannerNotice(`Ordner wurde nach „${folderPath}“ verschoben.`);
+            } else {
+              setBannerNotice(`Ordner wurde in „${folderPath}“ umbenannt.`);
+            }
           }}
           onDeleted={(updatedVault, deletedFolderId, movedToFolderId, movedEntriesCount, removedShareCount) => {
             setVault(updatedVault);
-            if (selectedFolderId === deletedFolderId) {
+            const stillExists =
+              selectedFolderId === 'all' ||
+              selectedFolderId === 'trash' ||
+              updatedVault.folders.some((f) => f.id === selectedFolderId);
+            if (selectedFolderId === deletedFolderId || !stillExists) {
               setSelectedFolderId(movedToFolderId || 'all');
             }
             if (removedShareCount > 0) {
               void loadOutgoingShares();
             }
-            const deletedName = folderModal.folder.name;
+            const deletedLabel = folderModal.mode === 'delete' ? folderModal.folder.path : 'Ordner';
             setFolderModal(null);
             if (movedEntriesCount > 0) {
               const targetName =
-                updatedVault.folders.find((f) => f.id === movedToFolderId)?.name || 'Zielordner';
+                updatedVault.folders.find((f) => f.id === movedToFolderId)?.path || 'Zielordner';
               setBannerNotice(
-                `Ordner „${deletedName}“ wurde gelöscht (${movedEntriesCount} ${
+                `Ordner „${deletedLabel}“ wurde gelöscht (${movedEntriesCount} ${
                   movedEntriesCount === 1 ? 'Eintrag' : 'Einträge'
                 } nach „${targetName}“ verschoben).`
               );
             } else {
-              setBannerNotice(`Ordner „${deletedName}“ wurde gelöscht.`);
+              setBannerNotice(`Ordner „${deletedLabel}“ wurde gelöscht.`);
             }
           }}
         />

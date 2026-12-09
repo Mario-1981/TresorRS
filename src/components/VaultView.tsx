@@ -48,6 +48,7 @@ import { EntryEditorModal } from './EntryEditorModal';
 import { EntryHistoryPanel } from './EntryHistoryPanel';
 import { ImportVaultModal } from './ImportVaultModal';
 import { ShareItemModal } from './ShareItemModal';
+import { getFolderAncestorIds, getFolderSubtreeIds } from '../utils/folders';
 
 function formatCompactShareFields(fields?: ShareFieldOptions): string {
   if (!fields) return 'Benutzername, Passwort & URL';
@@ -73,6 +74,7 @@ interface VaultViewProps {
   onSharesChanged: () => void;
   onOpenWebDav: () => void;
   onOpenShares: () => void;
+  onCreateFolder?: (parentFolderId?: string | null) => void;
   onEditFolder?: (folder: VaultFolder) => void;
   onDeleteFolder?: (folder: VaultFolder) => void;
   createModalRequestNonce: number;
@@ -108,6 +110,7 @@ export function VaultView({
   onSharesChanged,
   onOpenWebDav,
   onOpenShares,
+  onCreateFolder,
   onEditFolder,
   onDeleteFolder,
   createModalRequestNonce,
@@ -209,12 +212,17 @@ export function VaultView({
   const recycleBinEntries = vault?.recycleBin?.entries ?? [];
   const recycleBinFolders = vault?.recycleBin?.folders ?? [];
 
+  const selectedFolderSubtreeIds = useMemo(() => {
+    if (!vault || isRecycleBin || selectedFolderId === 'all') return null;
+    return getFolderSubtreeIds(vault.folders, selectedFolderId);
+  }, [vault, isRecycleBin, selectedFolderId]);
+
   const filteredEntries = useMemo(() => {
     if (!vault) return [];
     const q = search.trim().toLowerCase();
     const sourceEntries = isRecycleBin ? recycleBinEntries : vault.entries;
     return sourceEntries.filter((entry) => {
-      if (!isRecycleBin && selectedFolderId !== 'all' && entry.folderId !== selectedFolderId) {
+      if (!isRecycleBin && selectedFolderSubtreeIds && !selectedFolderSubtreeIds.has(entry.folderId)) {
         return false;
       }
       if (!isRecycleBin) {
@@ -224,10 +232,11 @@ export function VaultView({
         if (filterMode === 'ssh' && !entry.sshKey) return false;
         if (filterMode === 'passkeys' && !entry.passkey) return false;
         if (filterMode === 'shared') {
+          const folderChain = [entry.folderId, ...getFolderAncestorIds(vault.folders, entry.folderId)];
           const isShared = outgoingShares.some(
             (s) =>
               (s.itemType === 'entry' && s.sourceItemId === entry.id) ||
-              (s.itemType === 'folder' && s.sourceItemId === entry.folderId)
+              (s.itemType === 'folder' && folderChain.includes(s.sourceItemId))
           );
           if (!isShared) return false;
         }
@@ -249,7 +258,7 @@ export function VaultView({
         Boolean(entry.sshKey?.attachmentName.toLowerCase().includes(q))
       );
     });
-  }, [vault, recycleBinEntries, isRecycleBin, outgoingShares, search, selectedFolderId, filterMode]);
+  }, [vault, recycleBinEntries, isRecycleBin, outgoingShares, search, selectedFolderSubtreeIds, filterMode]);
 
   const sharesByEntryId = useMemo(() => {
     const map = new Map<string, OutgoingShare[]>();
@@ -273,8 +282,16 @@ export function VaultView({
     return map;
   }, [outgoingShares]);
 
-  const selectedFolderShares =
-    !isRecycleBin && selectedFolderId !== 'all' ? sharesByFolderId.get(selectedFolderId) || [] : [];
+  const selectedFolderShares = useMemo(() => {
+    if (!vault || isRecycleBin || selectedFolderId === 'all') return [];
+    const chain = [selectedFolderId, ...getFolderAncestorIds(vault.folders, selectedFolderId)];
+    const collected: OutgoingShare[] = [];
+    for (const fId of chain) {
+      const list = sharesByFolderId.get(fId);
+      if (list) collected.push(...list);
+    }
+    return collected;
+  }, [vault, isRecycleBin, selectedFolderId, sharesByFolderId]);
 
   const selectedEntry = useMemo(() => {
     if (!vault) return null;
@@ -362,7 +379,7 @@ export function VaultView({
         setSelectedEntryId(null);
       }
       const targetName =
-        res.vault.folders.find((f) => f.id === res.targetFolderId)?.name || 'Allgemein';
+        res.vault.folders.find((f) => f.id === res.targetFolderId)?.path || 'Allgemein';
       setRecycleNotice({
         text: entryTitle
           ? `„${entryTitle}“ wurde in den Ordner „${targetName}“ wiederhergestellt.`
@@ -896,7 +913,7 @@ export function VaultView({
                           className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
                         >
                           <Pencil className="w-3.5 h-3.5" />
-                          <span>Ordner umbenennen</span>
+                          <span>Ordner bearbeiten</span>
                         </button>
                       )}
                       {activeFolder && !activeFolder.isRoot && onDeleteFolder && (
@@ -935,14 +952,29 @@ export function VaultView({
                   <Upload className="w-3.5 h-3.5" />
                   <span>Importieren</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setNewFolderOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
-                >
-                  <FolderPlus className="w-3.5 h-3.5" />
-                  <span>Ordner</span>
-                </button>
+                {(() => {
+                  const activeFolder =
+                    selectedFolderId !== 'all'
+                      ? vault?.folders.find((f) => f.id === selectedFolderId) || null
+                      : null;
+                  const canCreateSubfolder = Boolean(activeFolder && !activeFolder.isRoot);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onCreateFolder) {
+                          onCreateFolder(canCreateSubfolder ? activeFolder!.id : null);
+                        } else {
+                          setNewFolderOpen(true);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" />
+                      <span>{canCreateSubfolder ? 'Unterordner' : 'Ordner'}</span>
+                    </button>
+                  );
+                })()}
               </>
             )}
           </div>
@@ -1030,7 +1062,12 @@ export function VaultView({
                   entry.expires && entry.expiryTime && new Date(entry.expiryTime).getTime() < Date.now()
                 );
                 const directShares = sharesByEntryId.get(entry.id) || [];
-                const inheritedFolderShares = sharesByFolderId.get(entry.folderId) || [];
+                const folderChainIds = vault
+                  ? [entry.folderId, ...getFolderAncestorIds(vault.folders, entry.folderId)]
+                  : [entry.folderId];
+                const inheritedFolderShares = folderChainIds.flatMap(
+                  (fId) => sharesByFolderId.get(fId) || []
+                );
                 const uniqueRecipientsMap = new Map<
                   string,
                   { targetType: 'user' | 'group'; targetName: string; hasDirect: boolean; hasFolder: boolean }
@@ -1351,7 +1388,7 @@ export function VaultView({
                     >
                       {(vault?.folders ?? []).map((f) => (
                         <option key={f.id} value={f.id}>
-                          Ordner: {f.name}
+                          Ordner: {f.path}
                         </option>
                       ))}
                     </select>

@@ -260,18 +260,24 @@ export const api = {
       body: JSON.stringify({ relyingParty, username }),
     }),
 
-  createFolder: (name: string) =>
+  createFolder: (name: string, parentFolderId?: string | null) =>
     apiRequest<{ folderId: string; vault: VaultPayload }>('/api/vault/folders', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({
+        name,
+        ...(parentFolderId ? { parentFolderId } : {}),
+      }),
     }),
 
-  updateFolder: (folderId: string, name: string) =>
+  updateFolder: (folderId: string, name: string, parentFolderId?: string | null) =>
     apiRequest<{ folderId: string; vault: VaultPayload; updatedShareCount: number }>(
       `/api/vault/folders/${encodeURIComponent(folderId)}`,
       {
         method: 'PUT',
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({
+          name,
+          ...(parentFolderId !== undefined ? { parentFolderId } : {}),
+        }),
       }
     ),
 
