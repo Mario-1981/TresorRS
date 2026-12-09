@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**TresorRS** ist ein webbasierter **KDBX 4.0 Passwortmanager** für Teams und Selbsthoster mit persönlichem Tresor pro Benutzer, nativer **WebDAV-Anbindung (RFC 4918)** für KeePass-Clients, feingranularen **Nur-Lese-Freigaben**, **SQLite & MariaDB** inkl. Live-Migration, **OIDC/SAML-SSO** sowie vollständiger **PWA-Unterstützung** für iPhone, iPad und Android.
+**TresorRS** ist ein webbasierter **KDBX 4.0 Passwortmanager** für Teams und Selbsthoster mit persönlichem Tresor pro Benutzer, nativer **WebDAV-Anbindung (RFC 4918)** für KeePass-Clients, feingranularen **Nur-Lese-Freigaben**, **SQLite & MariaDB** inkl. Live-Migration, **S3-kompatiblem Objektspeicher** für KDBX4-Dateien & WebDAV-Staging, **OpenID Connect (OIDC) SSO** sowie vollständiger **PWA-Unterstützung** für iPhone, iPad und Android.
 
 ---
 
@@ -26,9 +26,10 @@
 - **Passwortrichtlinien & Duplikaterkennung**
   - Verbindliche Anmeldepasswort-Richtlinie: mindestens **8 Zeichen** sowie mindestens **3 von 4 Zeichenklassen** (Großbuchstaben, Kleinbuchstaben, Ziffern, Sonderzeichen)
   - Eigener Menüpunkt **Doppelte Passwörter** zum Auffinden mehrfach genutzter Passwörter im Tresor
-- **Flexible Datenbank (SQLite & MariaDB)**
+- **Flexible Datenbank (SQLite & MariaDB) & S3-Objektspeicher**
   - Out-of-the-Box mit eingebettetem **SQLite** (`node:sqlite`, keine externen Dienste nötig)
   - Optionaler Betrieb mit **MariaDB** sowie **bidirektionale Live-Migration** zwischen SQLite und MariaDB direkt über die Weboberfläche
+  - **Echter S3-Support (AWS SigV4)** für alle Dateien außerhalb der Datenbank (`.kdbx`-Tresore und WebDAV-Staging) — kompatibel mit **AWS S3, MinIO, Hetzner Object Storage, Cloudflare R2, Garage, Ceph RGW, Backblaze B2 & Wasabi**, inkl. Verbindungstest, AES-256-GCM-verschlüsselter Speicherung des Secret Access Keys, **optionaler AES-256-GCM-Hüllenverschlüsselung & HMAC-SHA256-Dateinamen-Verschleierung** sowie **bidirektionaler Live-Migration (Lokal ↔ S3 & S3 ↔ S3)** mit SHA-256-Integritätsprüfung
 - **Installierbare WebApp (PWA) für iPhone, iPad & Android**
   - Vollständiges Web-App-Manifest, Android-Maskable- und Apple-Touch-Icons, Safe-Area-Unterstützung (Notch/Dynamic Island), mobile Bottom-Navigation, Offline-Hinweis und In-App-Installationsanleitung
   - Aus Sicherheitsgründen werden `/api/*` und `/webdav/*` niemals im Service Worker gecacht
@@ -256,6 +257,16 @@ Alle verfügbaren Variablen sind in [`.env.example`](.env.example) dokumentiert:
 | `MARIADB_PASSWORD` | *(leer)* | MariaDB-Passwort |
 | `MARIADB_DATABASE` | `tresor_rs` | Name der MariaDB-Datenbank |
 | `MARIADB_SSL` | `false` | TLS-Verbindung zu MariaDB aktivieren (`true` / `false`) |
+| `STORAGE_TYPE` | `local` | Tresor-Speicher für KDBX4-Dateien & WebDAV-Staging: `local` oder `s3` |
+| `S3_ENDPOINT` | *(leer)* | S3-Endpoint-URL (z. B. `https://fsn1.your-objectstorage.com` oder `http://minio:9000`; leer = AWS-Standard) |
+| `S3_REGION` | `eu-central-1` | S3-Region (z. B. `eu-central-1`, `fsn1`, `auto`) |
+| `S3_BUCKET` | *(leer)* | Name des S3-Buckets für `.kdbx`-Tresore und WebDAV-Staging |
+| `S3_PREFIX` | `tresor/` | Optionales Schlüssel-Präfix innerhalb des Buckets |
+| `S3_ACCESS_KEY_ID` | *(leer)* | S3 Access Key ID |
+| `S3_SECRET_ACCESS_KEY` | *(leer)* | S3 Secret Access Key (hat Vorrang vor einem über das Webinterface verschlüsselt gespeicherten Schlüssel) |
+| `S3_FORCE_PATH_STYLE` | `true` | Path-Style-URLs erzwingen (`true` für MinIO/Hetzner/R2/Garage/Ceph, `false` für AWS Virtual-Host) |
+| `S3_ENCRYPT_OBJECTS` | `false` | Optionale zusätzliche AES-256-GCM-Verschlüsselung aller S3-Objekte (ohne sichtbaren KDBX4-Header, erfordert festen `VAULT_ENCRYPTION_KEY`) |
+| `S3_OBFUSCATE_KEYS` | `false` | Optionale HMAC-SHA256-Verschleierung aller S3-Dateinamen & Pfade (`blobs/<hash>` ohne `.kdbx`-Endung, erfordert festen `VAULT_ENCRYPTION_KEY`) |
 
 ---
 

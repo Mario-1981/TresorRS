@@ -64,6 +64,66 @@ export function decryptSecret(ciphertext: string): string {
   return decrypted.toString('utf8');
 }
 
+function getS3BlobEncryptionKey(): Buffer {
+  return Buffer.from(
+    crypto.hkdfSync('sha256', getEncryptionKey(), Buffer.alloc(0), Buffer.from('tresor-rs:s3-blob-v1', 'utf8'), 32)
+  );
+}
+
+function getS3KeyObfuscationHmacKey(): Buffer {
+  return Buffer.from(
+    crypto.hkdfSync('sha256', getEncryptionKey(), Buffer.alloc(0), Buffer.from('tresor-rs:s3-key-name-v1', 'utf8'), 32)
+  );
+}
+
+/**
+ * Encrypts raw binary bytes for S3 using AES-256-GCM with domain-separated HKDF key and AAD.
+ * Wire format: [12-byte CSPRNG IV][16-byte GCM auth tag][ciphertext] — zero plaintext magic header.
+ */
+export function encryptS3Blob(plaintext: Uint8Array, aad: string): Uint8Array {
+  const key = getS3BlobEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(aad, 'utf8'));
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const combined = Buffer.concat([iv, tag, encrypted]);
+  return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength);
+}
+
+/**
+ * Decrypts AES-256-GCM S3 blob created by encryptS3Blob and verifies GCM integrity & AAD binding.
+ */
+export function decryptS3Blob(blob: Uint8Array, aad: string): Uint8Array {
+  if (blob.byteLength < 28) {
+    throw new Error('S3-Objekt ist zu kurz oder nicht mit TresorRS-S3-Verschlüsselung verschlüsselt');
+  }
+  const key = getS3BlobEncryptionKey();
+  const buf = Buffer.from(blob.buffer, blob.byteOffset, blob.byteLength);
+  const iv = buf.subarray(0, 12);
+  const tag = buf.subarray(12, 28);
+  const ciphertext = buf.subarray(28);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(Buffer.from(aad, 'utf8'));
+  decipher.setAuthTag(tag);
+  try {
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return new Uint8Array(decrypted.buffer, decrypted.byteOffset, decrypted.byteLength);
+  } catch {
+    throw new Error(
+      'S3-Objekt konnte nicht entschlüsselt werden (prüfen Sie VAULT_ENCRYPTION_KEY und die S3-Verschlüsselungsoption)'
+    );
+  }
+}
+
+/**
+ * Derives a deterministic 64-hex-character HMAC-SHA256 object identifier with no file extension or user ID leakage.
+ */
+export function deriveObfuscatedS3Key(scope: 'vault' | 'staging', logicalName: string): string {
+  const hmacKey = getS3KeyObfuscationHmacKey();
+  return crypto.createHmac('sha256', hmacKey).update(`${scope}:${logicalName}`, 'utf8').digest('hex');
+}
+
 function randomCharFrom(alphabet: string): string {
   const maxValid = Math.floor(256 / alphabet.length) * alphabet.length;
   while (true) {

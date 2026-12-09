@@ -27,6 +27,11 @@ import type {
   ShareTargetType,
   SsoConfig,
   SsoConfigUpdatePayload,
+  S3ConfigInput,
+  StorageBackendType,
+  StorageMigrationReport,
+  StorageStatusDto,
+  StorageTestResult,
   VaultCredentialsResponse,
   VaultEntryUpsertPayload,
   VaultImportPreview,
@@ -540,4 +545,37 @@ export const api = {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
+
+  // Vault & WebDAV Object Storage (Local Filesystem <-> S3, Admin)
+  getStorageStatus: () => apiRequest<StorageStatusDto>('/api/storage/status'),
+
+  testStorageConnection: (payload: {
+    backend: StorageBackendType;
+    s3?: Partial<S3ConfigInput>;
+  }) =>
+    apiRequest<StorageTestResult>('/api/storage/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateStorageConfig: (payload: {
+    activeBackend?: StorageBackendType;
+    s3?: Partial<S3ConfigInput>;
+    clearSecretAccessKey?: boolean;
+  }) =>
+    apiRequest<StorageStatusDto>('/api/storage/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  migrateStorage: (payload: {
+    targetBackend: StorageBackendType;
+    s3?: Partial<S3ConfigInput>;
+    switchActive?: boolean;
+    deleteSource?: boolean;
+  }) =>
+    apiRequest<{ report: StorageMigrationReport; status: StorageStatusDto }>('/api/storage/migrate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

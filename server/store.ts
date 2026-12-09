@@ -36,6 +36,15 @@ import {
   type MigrationReport,
 } from './db.ts';
 import {
+  LocalVaultStorageAdapter,
+  migrateVaultFilesBetweenAdapters,
+  readEnvS3Config,
+  S3VaultStorageAdapter,
+  validateS3Config,
+  type StagingFileStat,
+  type VaultStorageAdapter,
+} from './storage.ts';
+import {
   normalizeShareFieldOptions,
   type AuthSource,
   type DatabaseEngine,
@@ -44,8 +53,11 @@ import {
   type MariaDbConfigInput,
   type OidcClientSecretSource,
   type OutgoingShareDto,
+  type PersistedStorageConfig,
   type PublicGroup,
   type PublicUser,
+  type S3ConfigInput,
+  type S3SecretSource,
   type SessionRecord,
   type ShareDirectoryDto,
   type ShareFieldOptions,
@@ -53,6 +65,11 @@ import {
   type ShareTargetType,
   type SsoConfig,
   type SsoConfigUpdatePatch,
+  type StorageBackendType,
+  type StorageMigrationLogEntry,
+  type StorageMigrationReport,
+  type StorageStatusDto,
+  type StorageTestResult,
   type UserRecord,
   type UserRole,
   type VaultPolicyConfig,
@@ -166,10 +183,20 @@ class VaultStore {
   private initPromise: Promise<void> | null = null;
   private bootstrapLock = false;
   private migrationLock = false;
+  private storageMigrationLock = false;
 
   private db: DatabaseAdapter | null = null;
   private sqlitePath: string = resolveSafeSqlitePath();
   private mariadbConfig: MariaDbConfigInput | null = null;
+
+  private localStorage = new LocalVaultStorageAdapter(VAULTS_DIR, STAGING_DIR);
+  private storage: VaultStorageAdapter = this.localStorage;
+  private storageConfig: PersistedStorageConfig = {
+    activeBackend: 'local',
+    updatedAt: new Date().toISOString(),
+  };
+  private storageMigrations: StorageMigrationLogEntry[] = [];
+  private s3FallbackWarning: string | null = null;
 
   private getDb(): DatabaseAdapter {
     if (!this.db) {
@@ -300,6 +327,15 @@ class VaultStore {
       if (snapshot.vaultPolicy) this.vaultPolicy = { ...DEFAULT_VAULT_POLICY, ...snapshot.vaultPolicy };
     }
 
+    if (snapshot.storageConfig) {
+      this.storageConfig = snapshot.storageConfig;
+    }
+    if (Array.isArray(snapshot.storageMigrations)) {
+      this.storageMigrations = snapshot.storageMigrations.slice(0, 20);
+    }
+
+    await this.initializeStorageBackend();
+
     await db.saveSetting('sso_config', this.ssoConfig);
     await db.saveSetting('vault_policy', this.vaultPolicy);
 
@@ -356,16 +392,11 @@ class VaultStore {
   }
 
   async readVaultBytes(userId: string): Promise<Uint8Array> {
-    const filePath = this.getSafeVaultPath(userId);
-    const buf = await fs.readFile(filePath);
-    return new Uint8Array(buf);
+    return this.storage.readVault(userId);
   }
 
   async writeVaultBytes(userId: string, bytes: Uint8Array, isWebDavSync = false): Promise<{ size: number; etag: string; updatedAt: string }> {
-    const filePath = this.getSafeVaultPath(userId);
-    const tmpPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmpPath, bytes, { mode: 0o600 });
-    await fs.rename(tmpPath, filePath);
+    await this.storage.writeVault(userId, bytes);
 
     const etag = computeEtag(bytes);
     const updatedAt = new Date().toISOString();
@@ -380,6 +411,22 @@ class VaultStore {
       await this.getDb().upsertUser(user);
     }
     return { size: bytes.byteLength, etag, updatedAt };
+  }
+
+  async statStagingFile(userId: string, filename: string): Promise<StagingFileStat | null> {
+    return this.storage.statStaging(userId, filename);
+  }
+
+  async readStagingFile(userId: string, filename: string): Promise<Uint8Array | null> {
+    return this.storage.readStaging(userId, filename);
+  }
+
+  async writeStagingFile(userId: string, filename: string, bytes: Uint8Array): Promise<void> {
+    await this.storage.writeStaging(userId, filename, bytes);
+  }
+
+  async deleteStagingFile(userId: string, filename: string): Promise<void> {
+    await this.storage.deleteStaging(userId, filename);
   }
 
   normalizeUsername(raw: string): string {
@@ -898,7 +945,7 @@ class VaultStore {
       }
     }
     try {
-      await fs.unlink(this.getSafeVaultPath(id));
+      await this.storage.deleteVault(id);
     } catch {
       // Ignore if file already absent
     }
@@ -1847,6 +1894,464 @@ class VaultStore {
       sql,
       targetEngine,
     };
+  }
+
+  // ============================================================================
+  // Vault & WebDAV Object Storage (Local Filesystem <-> S3-Compatible Storage)
+  // ============================================================================
+  private getS3SecretStatus(): {
+    configured: boolean;
+    source: S3SecretSource;
+    storedInDb: boolean;
+    decryptable: boolean;
+    secret: string;
+  } {
+    const envSecret = process.env.S3_SECRET_ACCESS_KEY?.trim() || '';
+    const enc = this.storageConfig.s3?.secretAccessKeyEnc?.trim() || '';
+    let dbSecret = '';
+    let decryptable = false;
+    if (enc) {
+      try {
+        dbSecret = decryptSecret(enc);
+        decryptable = dbSecret.length > 0;
+      } catch {
+        dbSecret = '';
+        decryptable = false;
+      }
+    }
+
+    if (envSecret) {
+      return {
+        configured: true,
+        source: 'env',
+        storedInDb: Boolean(enc),
+        decryptable,
+        secret: envSecret,
+      };
+    }
+    if (dbSecret) {
+      return {
+        configured: true,
+        source: 'database',
+        storedInDb: true,
+        decryptable: true,
+        secret: dbSecret,
+      };
+    }
+    return {
+      configured: false,
+      source: 'none',
+      storedInDb: Boolean(enc),
+      decryptable: false,
+      secret: '',
+    };
+  }
+
+  private resolveS3ConfigInput(input?: Partial<S3ConfigInput>, options: { requireSecret?: boolean } = {}): S3ConfigInput {
+    const envCfg = (() => {
+      try {
+        return readEnvS3Config();
+      } catch {
+        return null;
+      }
+    })();
+    const dbCfg = this.storageConfig.s3;
+    const secretStatus = this.getS3SecretStatus();
+
+    const providedSecret =
+      typeof input?.secretAccessKey === 'string' && input.secretAccessKey.trim().length > 0
+        ? input.secretAccessKey.trim()
+        : secretStatus.secret;
+
+    const endpoint =
+      input?.endpoint !== undefined
+        ? input.endpoint
+        : dbCfg?.endpoint ?? envCfg?.endpoint ?? '';
+    const region =
+      input?.region !== undefined
+        ? input.region
+        : dbCfg?.region ?? envCfg?.region ?? 'eu-central-1';
+    const bucket =
+      input?.bucket !== undefined
+        ? input.bucket
+        : dbCfg?.bucket ?? envCfg?.bucket ?? '';
+    const prefix =
+      input?.prefix !== undefined
+        ? input.prefix
+        : dbCfg?.prefix ?? envCfg?.prefix ?? '';
+    const accessKeyId =
+      input?.accessKeyId !== undefined
+        ? input.accessKeyId
+        : dbCfg?.accessKeyId ?? envCfg?.accessKeyId ?? '';
+    const forcePathStyle =
+      typeof input?.forcePathStyle === 'boolean'
+        ? input.forcePathStyle
+        : dbCfg?.forcePathStyle ?? envCfg?.forcePathStyle;
+    const encryptObjects =
+      typeof input?.encryptObjects === 'boolean'
+        ? input.encryptObjects
+        : dbCfg?.encryptObjects ?? envCfg?.encryptObjects ?? false;
+    const obfuscateKeys =
+      typeof input?.obfuscateKeys === 'boolean'
+        ? input.obfuscateKeys
+        : dbCfg?.obfuscateKeys ?? envCfg?.obfuscateKeys ?? false;
+
+    return validateS3Config(
+      {
+        endpoint,
+        region,
+        bucket,
+        prefix,
+        accessKeyId,
+        secretAccessKey: providedSecret,
+        forcePathStyle,
+        encryptObjects,
+        obfuscateKeys,
+      },
+      options
+    );
+  }
+
+  private async initializeStorageBackend(): Promise<void> {
+    this.s3FallbackWarning = null;
+    await this.localStorage.ensureDirectories();
+
+    const envStorageType = process.env.STORAGE_TYPE?.trim().toLowerCase();
+    const wantsS3 =
+      envStorageType === 's3' ||
+      (envStorageType !== 'local' && this.storageConfig.activeBackend === 's3');
+
+    if (!wantsS3) {
+      this.storage = this.localStorage;
+      return;
+    }
+
+    try {
+      const s3Cfg = this.resolveS3ConfigInput(undefined, { requireSecret: true });
+      const s3Adapter = new S3VaultStorageAdapter(s3Cfg);
+      // Verify bucket reachability on startup with a read-only listing call
+      await s3Adapter.listVaultSummary();
+      this.storage = s3Adapter;
+      this.storageConfig = {
+        activeBackend: 's3',
+        s3: {
+          endpoint: s3Cfg.endpoint,
+          region: s3Cfg.region,
+          bucket: s3Cfg.bucket,
+          prefix: s3Cfg.prefix,
+          accessKeyId: s3Cfg.accessKeyId,
+          secretAccessKeyEnc: this.storageConfig.s3?.secretAccessKeyEnc,
+          forcePathStyle: s3Cfg.forcePathStyle,
+          encryptObjects: s3Cfg.encryptObjects,
+          obfuscateKeys: s3Cfg.obfuscateKeys,
+        },
+        updatedAt: this.storageConfig.updatedAt || new Date().toISOString(),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.s3FallbackWarning = `S3-Speicher beim Start nicht erreichbar (${msg}) — Fallback auf lokales Dateisystem aktiv.`;
+      console.warn('[TresorRS]', this.s3FallbackWarning);
+      this.storage = this.localStorage;
+    }
+  }
+
+  async getStorageStatus(): Promise<StorageStatusDto> {
+    const localSummary = await this.localStorage.listVaultSummary();
+    let activeSummary = localSummary;
+    if (this.storage.backend === 's3') {
+      try {
+        activeSummary = await this.storage.listVaultSummary();
+      } catch {
+        activeSummary = { objectCount: this.users.size, totalBytes: 0 };
+      }
+    }
+
+    const envCfg = (() => {
+      try {
+        return readEnvS3Config();
+      } catch {
+        return null;
+      }
+    })();
+    const dbCfg = this.storageConfig.s3;
+    const secretStatus = this.getS3SecretStatus();
+
+    const s3Endpoint = dbCfg?.endpoint ?? envCfg?.endpoint ?? '';
+    const s3Region = dbCfg?.region ?? envCfg?.region ?? 'eu-central-1';
+    const s3Bucket = dbCfg?.bucket ?? envCfg?.bucket ?? '';
+    const s3Prefix = dbCfg?.prefix ?? envCfg?.prefix ?? '';
+    const s3AccessKeyId = dbCfg?.accessKeyId ?? envCfg?.accessKeyId ?? '';
+    const s3ForcePathStyle = dbCfg?.forcePathStyle ?? envCfg?.forcePathStyle ?? true;
+    const s3EncryptObjects = dbCfg?.encryptObjects ?? envCfg?.encryptObjects ?? false;
+    const s3ObfuscateKeys = dbCfg?.obfuscateKeys ?? envCfg?.obfuscateKeys ?? false;
+    const s3Configured = Boolean(s3Bucket && s3AccessKeyId && secretStatus.configured);
+
+    return {
+      activeBackend: this.storage.backend,
+      localVaultsDir: path.relative(process.cwd(), VAULTS_DIR) || VAULTS_DIR,
+      localObjectCount: localSummary.objectCount,
+      localTotalBytes: localSummary.totalBytes,
+      activeObjectCount: activeSummary.objectCount,
+      activeTotalBytes: activeSummary.totalBytes,
+      s3Configured,
+      s3Endpoint,
+      s3Region,
+      s3Bucket,
+      s3Prefix,
+      s3AccessKeyId,
+      s3ForcePathStyle,
+      s3EncryptObjects,
+      s3ObfuscateKeys,
+      s3SecretConfigured: secretStatus.configured,
+      s3SecretSource: secretStatus.source,
+      s3SecretStoredInDb: secretStatus.storedInDb,
+      s3SecretDecryptable: secretStatus.decryptable,
+      persistenceConfigured: hasPersistentEncryptionKey(),
+      s3FallbackWarning: this.s3FallbackWarning,
+      migrations: [...this.storageMigrations],
+    };
+  }
+
+  async testStorageConnection(input: {
+    backend: StorageBackendType;
+    s3?: Partial<S3ConfigInput>;
+  }): Promise<StorageTestResult> {
+    if (input.backend === 'local') {
+      const probe = await this.localStorage.testConnection();
+      return {
+        ok: true,
+        backend: 'local',
+        ...probe,
+      };
+    }
+
+    const cfg = this.resolveS3ConfigInput(input.s3, { requireSecret: true });
+    const adapter = new S3VaultStorageAdapter(cfg);
+    const probe = await adapter.testConnection();
+    return {
+      ok: true,
+      backend: 's3',
+      ...probe,
+    };
+  }
+
+  async updateStorageConfig(input: {
+    activeBackend?: StorageBackendType;
+    s3?: Partial<S3ConfigInput>;
+    clearSecretAccessKey?: boolean;
+  }): Promise<StorageStatusDto> {
+    const nextBackend: StorageBackendType =
+      input.activeBackend === 's3' || input.activeBackend === 'local'
+        ? input.activeBackend
+        : this.storage.backend;
+
+    const existingS3 = this.storageConfig.s3;
+    let nextSecretEnc = existingS3?.secretAccessKeyEnc;
+    if (input.clearSecretAccessKey) {
+      nextSecretEnc = undefined;
+    } else if (typeof input.s3?.secretAccessKey === 'string' && input.s3.secretAccessKey.trim().length > 0) {
+      const rawSecret = input.s3.secretAccessKey.trim();
+      if (rawSecret.length < 6 || rawSecret.length > 256) {
+        throw new Error('S3 Secret Access Key muss zwischen 6 und 256 Zeichen lang sein');
+      }
+      nextSecretEnc = encryptSecret(rawSecret);
+    }
+
+    let nextS3Persisted = existingS3;
+    let verifiedS3Adapter: S3VaultStorageAdapter | null = null;
+
+    if (input.s3 || nextBackend === 's3') {
+      const cfg = this.resolveS3ConfigInput(input.s3, { requireSecret: nextBackend === 's3' });
+
+      // Prevent silent format/location change while S3 is already active with existing vaults
+      if (
+        this.storage instanceof S3VaultStorageAdapter &&
+        nextBackend === 's3' &&
+        this.users.size > 0 &&
+        (cfg.encryptObjects !== this.storage.config.encryptObjects ||
+          cfg.obfuscateKeys !== this.storage.config.obfuscateKeys ||
+          cfg.bucket !== this.storage.config.bucket ||
+          cfg.prefix !== this.storage.config.prefix)
+      ) {
+        throw new Error(
+          'Änderungen an S3-Verschlüsselung, Dateinamen-Verschleierung, Bucket oder Präfix bei aktivem S3-Speicher erfordern „Live-Migration starten & umschalten“, damit alle bestehenden Tresore sauber umgewandelt werden.'
+        );
+      }
+
+      nextS3Persisted = {
+        endpoint: cfg.endpoint,
+        region: cfg.region,
+        bucket: cfg.bucket,
+        prefix: cfg.prefix,
+        accessKeyId: cfg.accessKeyId,
+        ...(nextSecretEnc ? { secretAccessKeyEnc: nextSecretEnc } : {}),
+        forcePathStyle: cfg.forcePathStyle,
+        encryptObjects: cfg.encryptObjects,
+        obfuscateKeys: cfg.obfuscateKeys,
+      };
+
+      if (nextBackend === 's3') {
+        verifiedS3Adapter = new S3VaultStorageAdapter(cfg);
+        await verifiedS3Adapter.testConnection();
+      }
+    }
+
+    // Prevent switching directly to a backend that is missing existing users' KDBX vaults
+    if (nextBackend !== this.storage.backend && this.users.size > 0) {
+      const targetAdapter: VaultStorageAdapter =
+        nextBackend === 's3' && verifiedS3Adapter ? verifiedS3Adapter : this.localStorage;
+      let missingCount = 0;
+      for (const user of this.users.values()) {
+        if (!(await targetAdapter.vaultExists(user.id))) {
+          missingCount++;
+        }
+      }
+      if (missingCount > 0) {
+        throw new Error(
+          `Direktes Umschalten abgebrochen: Im Zielspeicher fehlen ${missingCount} von ${this.users.size} KDBX4-Tresordateien. Bitte nutzen Sie „Live-Migration starten“, um alle Tresore mit SHA-256-Prüfung zu übertragen.`
+        );
+      }
+    }
+
+    this.storageConfig = {
+      activeBackend: nextBackend,
+      ...(nextS3Persisted ? { s3: nextS3Persisted } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (nextBackend === 's3' && verifiedS3Adapter) {
+      this.storage = verifiedS3Adapter;
+      this.s3FallbackWarning = null;
+    } else if (nextBackend === 'local') {
+      this.storage = this.localStorage;
+      this.s3FallbackWarning = null;
+    }
+
+    await this.getDb().saveSetting('storage_config', this.storageConfig);
+    return this.getStorageStatus();
+  }
+
+  async migrateStorage(input: {
+    targetBackend: StorageBackendType;
+    s3?: Partial<S3ConfigInput>;
+    switchActive?: boolean;
+    deleteSource?: boolean;
+  }): Promise<{ report: StorageMigrationReport; status: StorageStatusDto }> {
+    if (this.storageMigrationLock) {
+      throw new Error('Eine Tresor-Speicher-Migration läuft bereits');
+    }
+    this.storageMigrationLock = true;
+
+    try {
+      const source = this.storage;
+      let target: VaultStorageAdapter;
+      let nextS3Cfg: S3ConfigInput | null = null;
+      let nextSecretEnc = this.storageConfig.s3?.secretAccessKeyEnc;
+
+      if (input.targetBackend === 's3') {
+        nextS3Cfg = this.resolveS3ConfigInput(input.s3, { requireSecret: true });
+        if (
+          source instanceof S3VaultStorageAdapter &&
+          source.config.endpoint === nextS3Cfg.endpoint &&
+          source.config.bucket === nextS3Cfg.bucket &&
+          source.config.prefix === nextS3Cfg.prefix &&
+          source.config.encryptObjects === nextS3Cfg.encryptObjects &&
+          source.config.obfuscateKeys === nextS3Cfg.obfuscateKeys
+        ) {
+          throw new Error(
+            'Quell- und Ziel-S3-Konfiguration (Bucket, Präfix, Verschlüsselung & Verschleierung) sind identisch'
+          );
+        }
+        if (
+          source instanceof S3VaultStorageAdapter &&
+          input.switchActive === false &&
+          source.config.endpoint === nextS3Cfg.endpoint &&
+          source.config.bucket === nextS3Cfg.bucket &&
+          source.config.prefix === nextS3Cfg.prefix &&
+          source.config.obfuscateKeys === nextS3Cfg.obfuscateKeys
+        ) {
+          throw new Error(
+            'Eine In-Place-Umstellung der S3-Verschlüsselung im selben Bucket/Pfad erfordert das direkte Umschalten („Nach erfolgreicher Prüfung sofort auf Zielspeicher umschalten“).'
+          );
+        }
+        if (typeof input.s3?.secretAccessKey === 'string' && input.s3.secretAccessKey.trim().length > 0) {
+          nextSecretEnc = encryptSecret(input.s3.secretAccessKey.trim());
+        }
+        target = new S3VaultStorageAdapter(nextS3Cfg);
+      } else {
+        if (source.backend === 'local') {
+          throw new Error('Lokales Dateisystem ist bereits als aktiver Tresor-Speicher ausgewählt');
+        }
+        await this.localStorage.ensureDirectories();
+        target = this.localStorage;
+      }
+
+      // Verify target read/write/delete before copying real user vaults
+      await target.testConnection();
+
+      const report = await migrateVaultFilesBetweenAdapters(source, target, this.listUsers(), {
+        deleteSource: input.deleteSource === true,
+        switchActive: input.switchActive !== false,
+      });
+
+      const shouldSwitch = input.switchActive !== false;
+      const nextS3Persisted = nextS3Cfg
+        ? {
+            endpoint: nextS3Cfg.endpoint,
+            region: nextS3Cfg.region,
+            bucket: nextS3Cfg.bucket,
+            prefix: nextS3Cfg.prefix,
+            accessKeyId: nextS3Cfg.accessKeyId,
+            ...(nextSecretEnc ? { secretAccessKeyEnc: nextSecretEnc } : {}),
+            forcePathStyle: nextS3Cfg.forcePathStyle,
+            encryptObjects: nextS3Cfg.encryptObjects,
+            obfuscateKeys: nextS3Cfg.obfuscateKeys,
+          }
+        : this.storageConfig.s3;
+
+      if (shouldSwitch) {
+        this.storage = target;
+        this.s3FallbackWarning = null;
+        this.storageConfig = {
+          activeBackend: target.backend,
+          ...(nextS3Persisted ? { s3: nextS3Persisted } : {}),
+          updatedAt: report.migratedAt,
+        };
+      } else if (nextS3Persisted && this.storage.backend !== 's3') {
+        // Only persist standby S3 config when still on local storage; never desync an active S3 backend
+        this.storageConfig = {
+          ...this.storageConfig,
+          s3: nextS3Persisted,
+          updatedAt: report.migratedAt,
+        };
+      }
+
+      const modeNotes: string[] = [];
+      if (nextS3Cfg?.encryptObjects) modeNotes.push('AES-256-GCM');
+      if (nextS3Cfg?.obfuscateKeys) modeNotes.push('verschleierte IDs');
+      const modeSuffix = modeNotes.length > 0 ? ` [${modeNotes.join(', ')}]` : '';
+
+      const logEntry: StorageMigrationLogEntry = {
+        id: report.id,
+        sourceBackend: report.sourceBackend,
+        targetBackend: report.targetBackend,
+        vaultsMigrated: report.vaultsMigrated,
+        bytesTransferred: report.bytesTransferred,
+        verifiedCount: report.vaultsMigrated,
+        status: 'completed',
+        summary: `${shouldSwitch ? '' : 'Kopie ohne Umschaltung: '}${report.sourceBackend.toUpperCase()} → ${report.targetBackend.toUpperCase()}${modeSuffix} (${report.vaultsMigrated} Tresore, ${report.bytesTransferred} Bytes, SHA-256 geprüft, ${report.durationMs} ms)`,
+        migratedAt: report.migratedAt,
+      };
+      this.storageMigrations = [logEntry, ...this.storageMigrations].slice(0, 20);
+
+      await this.getDb().saveSetting('storage_config', this.storageConfig);
+      await this.getDb().saveSetting('storage_migrations', this.storageMigrations);
+
+      const status = await this.getStorageStatus();
+      return { report, status };
+    } finally {
+      this.storageMigrationLock = false;
+    }
   }
 }
 

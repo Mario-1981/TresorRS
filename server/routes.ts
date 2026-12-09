@@ -1938,5 +1938,82 @@ export function createApiRouter(): express.Router {
     }
   });
 
+  // --- Vault & WebDAV Object Storage (Local Filesystem <-> S3-Compatible Storage, Admin) ---
+  router.get('/storage/status', requireAuth, requireAdmin, async (_req: AuthedRequest, res: Response) => {
+    try {
+      const status = await store.getStorageStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Speicherstatus konnte nicht geladen werden',
+      });
+    }
+  });
+
+  router.post('/storage/test', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
+    try {
+      const body = req.body ?? {};
+      const backend = body.backend === 's3' ? 's3' : body.backend === 'local' ? 'local' : null;
+      if (!backend) {
+        res.status(400).json({ error: 'Ungültiger Speichertyp (erwartet: local oder s3)' });
+        return;
+      }
+      const result = await store.testStorageConnection({
+        backend,
+        s3: body.s3 && typeof body.s3 === 'object' ? body.s3 : undefined,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Speicherverbindung fehlgeschlagen',
+      });
+    }
+  });
+
+  router.put('/storage/config', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
+    try {
+      const body = req.body ?? {};
+      const activeBackend =
+        body.activeBackend === 's3' || body.activeBackend === 'local' ? body.activeBackend : undefined;
+      const status = await store.updateStorageConfig({
+        activeBackend,
+        s3: body.s3 && typeof body.s3 === 'object' ? body.s3 : undefined,
+        clearSecretAccessKey: body.clearSecretAccessKey === true,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Speicherkonfiguration konnte nicht gespeichert werden',
+      });
+    }
+  });
+
+  router.post('/storage/migrate', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
+    try {
+      const body = req.body ?? {};
+      const targetBackend =
+        body.targetBackend === 's3' ? 's3' : body.targetBackend === 'local' ? 'local' : null;
+      if (!targetBackend) {
+        res.status(400).json({ error: 'Ungültiger Ziel-Speichertyp (erwartet: local oder s3)' });
+        return;
+      }
+      const result = await store.migrateStorage({
+        targetBackend,
+        s3: body.s3 && typeof body.s3 === 'object' ? body.s3 : undefined,
+        switchActive: body.switchActive !== false,
+        deleteSource: body.deleteSource === true,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Speicher-Migration fehlgeschlagen',
+      });
+    }
+  });
+
   return router;
 }

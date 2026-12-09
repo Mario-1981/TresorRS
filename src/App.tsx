@@ -261,7 +261,7 @@ export default function App() {
     shares: 'Freigaben',
     webdav: 'WebDAV & KeePass',
     users: 'Benutzer & Gruppen',
-    database: 'Datenbank & Migration',
+    database: 'Datenbank & Speicher',
     sso: 'SSO & Richtlinien',
   };
 
@@ -288,7 +288,7 @@ export default function App() {
     { id: 'users', label: 'Benutzer & Gruppen', icon: Users },
     ...(currentUser.role === 'admin'
       ? [
-          { id: 'database' as SectionId, label: 'Datenbank', icon: Database },
+          { id: 'database' as SectionId, label: 'Datenbank & Speicher', icon: Database },
           { id: 'sso' as SectionId, label: 'SSO & Richtlinien', icon: ShieldCheck },
         ]
       : []),

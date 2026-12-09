@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRightLeft,
   CheckCircle2,
+  Cloud,
   Database,
   Download,
   HardDrive,
@@ -12,12 +13,14 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { api } from '../api';
+import { S3StorageTab } from './S3StorageTab';
 import type {
   DatabaseEngine,
   DatabaseMigrationReport,
   DatabaseStatusDto,
   DatabaseTestResult,
   PublicUser,
+  StorageStatusDto,
 } from '../types';
 
 interface DatabaseViewProps {
@@ -42,7 +45,9 @@ function formatTimestamp(iso: string): string {
 }
 
 export function DatabaseView({ currentUser }: DatabaseViewProps) {
+  const [activeTab, setActiveTab] = useState<'database' | 'storage'>('database');
   const [status, setStatus] = useState<DatabaseStatusDto | null>(null);
+  const [storageStatus, setStorageStatus] = useState<StorageStatusDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -76,8 +81,12 @@ export function DatabaseView({ currentUser }: DatabaseViewProps) {
     setLoading(true);
     setError(null);
     try {
-      const data = await api.getDatabaseStatus();
+      const [data, storageData] = await Promise.all([
+        api.getDatabaseStatus(),
+        api.getStorageStatus(),
+      ]);
       setStatus(data);
+      setStorageStatus(storageData);
       setMariaHost((prev) => prev || data.mariadbHost);
       setMariaPort((prev) => (prev !== '3306' ? prev : String(data.mariadbPort || 3306)));
       setMariaDatabase((prev) => (prev !== 'tresor_rs' ? prev : data.mariadbDatabase || 'tresor_rs'));
@@ -88,7 +97,7 @@ export function DatabaseView({ currentUser }: DatabaseViewProps) {
         setSqliteFilename('tresor.db');
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Datenbankstatus konnte nicht geladen werden');
+      setError(err instanceof Error ? err.message : 'Status konnte nicht geladen werden');
     } finally {
       setLoading(false);
     }
@@ -185,10 +194,10 @@ export function DatabaseView({ currentUser }: DatabaseViewProps) {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
           <h1 className="font-display text-xl font-semibold text-slate-900 dark:text-white tracking-tight">
-            Datenbank & Migration
+            Datenbank &amp; Tresor-Speicher
           </h1>
           <p className="text-xs text-slate-600 dark:text-slate-400">
-            Verwaltung der Metadaten-Datenbank (SQLite oder MariaDB) sowie verlustfreie Live-Migration zwischen beiden Engines.
+            Verwaltung der Metadaten-Datenbank (SQLite / MariaDB) sowie des Objektspeichers für alle KDBX4-Dateien &amp; WebDAV-Staging (Lokal / S3).
           </p>
         </div>
         <button
@@ -202,12 +211,44 @@ export function DatabaseView({ currentUser }: DatabaseViewProps) {
         </button>
       </div>
 
+      {/* Section Sub-Tabs */}
+      <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800 overflow-x-auto">
+        <button
+          type="button"
+          onClick={() => setActiveTab('database')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+            activeTab === 'database'
+              ? 'border-blue-700 dark:border-blue-400 text-blue-800 dark:text-blue-300'
+              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          <Database className="w-3.5 h-3.5" />
+          <span>Metadaten-Datenbank ({status?.activeEngine === 'mariadb' ? 'MariaDB' : 'SQLite'})</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('storage')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+            activeTab === 'storage'
+              ? 'border-blue-700 dark:border-blue-400 text-blue-800 dark:text-blue-300'
+              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          <Cloud className="w-3.5 h-3.5" />
+          <span>Tresor-Speicher / S3 ({storageStatus?.activeBackend === 's3' ? 'S3 aktiv' : 'Lokal'})</span>
+        </button>
+      </div>
+
       {error && (
         <div className="p-3.5 text-xs text-red-800 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-md">
           {error}
         </div>
       )}
 
+      {activeTab === 'storage' ? (
+        <S3StorageTab status={storageStatus} loading={loading} onStatusChange={setStorageStatus} />
+      ) : (
+        <>
       {/* Active Database Overview */}
       {status && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-5">
@@ -272,7 +313,16 @@ export function DatabaseView({ currentUser }: DatabaseViewProps) {
             <Lock className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
             <p>
               <span className="font-medium text-slate-800 dark:text-slate-200">Strikte Datentrennung:</span>{' '}
-              Die SQL-Datenbank verwaltet ausschließlich Benutzerkonten, Gruppen, SSO-Regeln und Tresor-Metadaten. Alle verschlüsselten Passwörter, Dateianhänge, SSH-Schlüssel und Passkeys verbleiben unverändert in den einzelnen <span className="font-mono">.kdbx</span>-Dateien unter <span className="font-mono">data/vaults/</span>.
+              Die SQL-Datenbank verwaltet ausschließlich Benutzerkonten, Gruppen, SSO-Regeln und Tresor-Metadaten. Alle verschlüsselten Passwörter, Dateianhänge, SSH-Schlüssel und Passkeys verbleiben in den einzelnen <span className="font-mono">.kdbx</span>-Dateien unter{' '}
+              <span className="font-mono">
+                {storageStatus?.activeBackend === 's3'
+                  ? `s3://${storageStatus.s3Bucket}/${storageStatus.s3Prefix}${storageStatus.s3ObfuscateKeys ? 'blobs/' : 'vaults/'}`
+                  : `${storageStatus?.localVaultsDir || 'data/vaults'}/`}
+              </span>
+              {storageStatus?.activeBackend === 's3' && storageStatus.s3EncryptObjects
+                ? ' (zusätzlich AES-256-GCM-verschlüsselt)'
+                : ''}
+              .
             </p>
           </div>
         </section>
@@ -617,6 +667,8 @@ MARIADB_SSL=true`}
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 }

@@ -13,7 +13,9 @@ import {
   type DatabaseMigrationLogEntry,
   type GroupRecord,
   type MariaDbConfigInput,
+  type PersistedStorageConfig,
   type SsoConfig,
+  type StorageMigrationLogEntry,
   type UserRecord,
   type UserRole,
   type VaultPolicyConfig,
@@ -38,6 +40,8 @@ export interface DatabaseSnapshot {
   shareImports: VaultShareImportRecord[];
   ssoConfig: SsoConfig | null;
   vaultPolicy: VaultPolicyConfig | null;
+  storageConfig?: PersistedStorageConfig | null;
+  storageMigrations?: StorageMigrationLogEntry[];
   migrations: DatabaseMigrationLogEntry[];
 }
 
@@ -546,10 +550,17 @@ export class SqliteAdapter implements DatabaseAdapter {
 
     let ssoConfig: SsoConfig | null = null;
     let vaultPolicy: VaultPolicyConfig | null = null;
+    let storageConfig: PersistedStorageConfig | null = null;
+    let storageMigrations: StorageMigrationLogEntry[] = [];
     for (const row of setRows) {
       try {
         if (row.key_name === 'sso_config') ssoConfig = JSON.parse(row.value_json) as SsoConfig;
         if (row.key_name === 'vault_policy') vaultPolicy = JSON.parse(row.value_json) as VaultPolicyConfig;
+        if (row.key_name === 'storage_config') storageConfig = JSON.parse(row.value_json) as PersistedStorageConfig;
+        if (row.key_name === 'storage_migrations') {
+          const parsed = JSON.parse(row.value_json);
+          if (Array.isArray(parsed)) storageMigrations = parsed as StorageMigrationLogEntry[];
+        }
       } catch {
         // Ignore malformed setting
       }
@@ -562,6 +573,8 @@ export class SqliteAdapter implements DatabaseAdapter {
       shareImports: hydrateShareImports(importRows),
       ssoConfig,
       vaultPolicy,
+      storageConfig,
+      storageMigrations,
       migrations: hydrateMigrations(migRows),
     };
   }
@@ -672,6 +685,12 @@ export class SqliteAdapter implements DatabaseAdapter {
       }
       if (snapshot.vaultPolicy) {
         insSetting.run('vault_policy', JSON.stringify(snapshot.vaultPolicy), now);
+      }
+      if (snapshot.storageConfig) {
+        insSetting.run('storage_config', JSON.stringify(snapshot.storageConfig), now);
+      }
+      if (snapshot.storageMigrations && snapshot.storageMigrations.length > 0) {
+        insSetting.run('storage_migrations', JSON.stringify(snapshot.storageMigrations), now);
       }
       insSetting.run('schema_version', JSON.stringify(CURRENT_SCHEMA_VERSION), now);
 
@@ -1102,10 +1121,17 @@ export class MariaDbAdapter implements DatabaseAdapter {
 
     let ssoConfig: SsoConfig | null = null;
     let vaultPolicy: VaultPolicyConfig | null = null;
+    let storageConfig: PersistedStorageConfig | null = null;
+    let storageMigrations: StorageMigrationLogEntry[] = [];
     for (const row of setRows as unknown as RawSettingRow[]) {
       try {
         if (row.key_name === 'sso_config') ssoConfig = JSON.parse(row.value_json) as SsoConfig;
         if (row.key_name === 'vault_policy') vaultPolicy = JSON.parse(row.value_json) as VaultPolicyConfig;
+        if (row.key_name === 'storage_config') storageConfig = JSON.parse(row.value_json) as PersistedStorageConfig;
+        if (row.key_name === 'storage_migrations') {
+          const parsed = JSON.parse(row.value_json);
+          if (Array.isArray(parsed)) storageMigrations = parsed as StorageMigrationLogEntry[];
+        }
       } catch {
         // Ignore malformed setting
       }
@@ -1118,6 +1144,8 @@ export class MariaDbAdapter implements DatabaseAdapter {
       shareImports: hydrateShareImports(importRows as unknown as RawShareImportRow[]),
       ssoConfig,
       vaultPolicy,
+      storageConfig,
+      storageMigrations,
       migrations: hydrateMigrations(migRows as unknown as RawMigrationRow[]),
     };
   }
@@ -1225,6 +1253,10 @@ export class MariaDbAdapter implements DatabaseAdapter {
       };
       if (snapshot.ssoConfig) await upsertSetting('sso_config', snapshot.ssoConfig);
       if (snapshot.vaultPolicy) await upsertSetting('vault_policy', snapshot.vaultPolicy);
+      if (snapshot.storageConfig) await upsertSetting('storage_config', snapshot.storageConfig);
+      if (snapshot.storageMigrations && snapshot.storageMigrations.length > 0) {
+        await upsertSetting('storage_migrations', snapshot.storageMigrations);
+      }
       await upsertSetting('schema_version', CURRENT_SCHEMA_VERSION);
 
       for (const m of snapshot.migrations) {
@@ -1832,6 +1864,10 @@ export function generateSqlExport(snapshot: DatabaseSnapshot, targetEngine: Data
 
   if (snapshot.ssoConfig) lines.push(settingClause('sso_config', snapshot.ssoConfig));
   if (snapshot.vaultPolicy) lines.push(settingClause('vault_policy', snapshot.vaultPolicy));
+  if (snapshot.storageConfig) lines.push(settingClause('storage_config', snapshot.storageConfig));
+  if (snapshot.storageMigrations && snapshot.storageMigrations.length > 0) {
+    lines.push(settingClause('storage_migrations', snapshot.storageMigrations));
+  }
   lines.push(settingClause('schema_version', CURRENT_SCHEMA_VERSION));
 
   lines.push('');

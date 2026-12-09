@@ -350,6 +350,81 @@ export interface DatabaseMigrationReport {
   migratedAt: string;
 }
 
+export type StorageBackendType = 'local' | 's3';
+export type S3SecretSource = 'env' | 'database' | 'none';
+
+export interface S3ConfigInput {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  forcePathStyle: boolean;
+  encryptObjects: boolean;
+  obfuscateKeys: boolean;
+}
+
+export interface StorageMigrationLogEntry {
+  id: string;
+  sourceBackend: StorageBackendType;
+  targetBackend: StorageBackendType;
+  vaultsMigrated: number;
+  bytesTransferred: number;
+  verifiedCount: number;
+  status: 'completed' | 'failed';
+  summary: string;
+  migratedAt: string;
+}
+
+export interface StorageStatusDto {
+  activeBackend: StorageBackendType;
+  localVaultsDir: string;
+  localObjectCount: number;
+  localTotalBytes: number;
+  activeObjectCount: number;
+  activeTotalBytes: number;
+  s3Configured: boolean;
+  s3Endpoint: string;
+  s3Region: string;
+  s3Bucket: string;
+  s3Prefix: string;
+  s3AccessKeyId: string;
+  s3ForcePathStyle: boolean;
+  s3EncryptObjects: boolean;
+  s3ObfuscateKeys: boolean;
+  s3SecretConfigured: boolean;
+  s3SecretSource: S3SecretSource;
+  s3SecretStoredInDb: boolean;
+  s3SecretDecryptable: boolean;
+  persistenceConfigured: boolean;
+  s3FallbackWarning: string | null;
+  migrations: StorageMigrationLogEntry[];
+}
+
+export interface StorageTestResult {
+  ok: boolean;
+  backend: StorageBackendType;
+  endpointLabel: string;
+  latencyMs: number;
+  writeVerified: boolean;
+  objectCount: number;
+}
+
+export interface StorageMigrationReport {
+  id: string;
+  sourceBackend: StorageBackendType;
+  targetBackend: StorageBackendType;
+  vaultsMigrated: number;
+  vaultsSkipped: number;
+  bytesTransferred: number;
+  verified: boolean;
+  switchedActive: boolean;
+  deletedSource: boolean;
+  durationMs: number;
+  migratedAt: string;
+}
+
 export type ShareItemType = 'entry' | 'folder';
 export type ShareTargetType = 'user' | 'group';
 
