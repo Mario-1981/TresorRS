@@ -8,11 +8,13 @@ import {
   LogOut,
   Menu,
   Moon,
+  Pencil,
   Plus,
   Share2,
   ShieldAlert,
   ShieldCheck,
   Sun,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -21,6 +23,7 @@ import { AuthView } from './components/AuthView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { DatabaseView } from './components/DatabaseView';
 import { DuplicatesView } from './components/DuplicatesView';
+import { FolderManageModal } from './components/FolderManageModal';
 import { OfflineBanner } from './components/OfflineBanner';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SharesView } from './components/SharesView';
@@ -28,7 +31,14 @@ import { SsoArchitectureView } from './components/SsoArchitectureView';
 import { UsersGroupsView } from './components/UsersGroupsView';
 import { VaultView } from './components/VaultView';
 import { WebDavView } from './components/WebDavView';
-import type { AuthStatusResponse, OutgoingShare, PublicUser, VaultEntry, VaultPayload } from './types';
+import type {
+  AuthStatusResponse,
+  OutgoingShare,
+  PublicUser,
+  VaultEntry,
+  VaultFolder,
+  VaultPayload,
+} from './types';
 
 type SectionId = 'vault' | 'duplicates' | 'shares' | 'webdav' | 'users' | 'database' | 'sso';
 
@@ -49,6 +59,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [passwordPolicyWarning, setPasswordPolicyWarning] = useState(false);
+  const [folderModal, setFolderModal] = useState<{ mode: 'edit' | 'delete'; folder: VaultFolder } | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -204,7 +215,7 @@ export default function App() {
     webdav: 'WebDAV & KeePass',
     users: 'Benutzer & Gruppen',
     database: 'Datenbank & Migration',
-    sso: 'SSO & Rust-Architektur',
+    sso: 'SSO & Richtlinien',
   };
 
   const selectedFolderName =
@@ -228,8 +239,12 @@ export default function App() {
     { id: 'shares', label: 'Freigaben', icon: Share2 },
     { id: 'webdav', label: 'WebDAV & KeePass', icon: FolderSync },
     { id: 'users', label: 'Benutzer & Gruppen', icon: Users },
-    ...(currentUser.role === 'admin' ? [{ id: 'database' as SectionId, label: 'Datenbank', icon: Database }] : []),
-    { id: 'sso', label: 'SSO & Rust-Backend', icon: ShieldCheck },
+    ...(currentUser.role === 'admin'
+      ? [
+          { id: 'database' as SectionId, label: 'Datenbank', icon: Database },
+          { id: 'sso' as SectionId, label: 'SSO & Richtlinien', icon: ShieldCheck },
+        ]
+      : []),
   ];
 
   const sidebarContent = (
@@ -337,41 +352,73 @@ export default function App() {
                     : undefined;
 
               return (
-                <button
+                <div
                   key={folder.id}
-                  type="button"
-                  title={folderShareTitle}
-                  onClick={() => {
-                    setActiveSection('vault');
-                    setSelectedFolderId(folder.id);
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs rounded-md transition-colors ${
+                  className={`group flex items-center gap-1 rounded-md transition-colors ${
                     active
                       ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium'
                       : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60'
                   }`}
                 >
-                  <span className="flex items-center gap-2 min-w-0 truncate">
-                    <Folder className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">{folder.name}</span>
-                  </span>
-                  <span className="flex items-center gap-1.5 shrink-0">
-                    {(folderDirectShares.length > 0 || sharedEntryCountInFolder > 0) && (
-                      <Share2
-                        className={`w-3 h-3 shrink-0 ${
-                          folderDirectShares.length > 0
-                            ? 'text-blue-700 dark:text-blue-400'
-                            : 'text-slate-400 dark:text-slate-500'
-                        }`}
-                        aria-label={folderShareTitle}
-                      />
-                    )}
-                    <span className="font-mono tabular-nums text-[11px] text-slate-400">
-                      {folder.entryCount}
+                  <button
+                    type="button"
+                    title={folderShareTitle}
+                    onClick={() => {
+                      setActiveSection('vault');
+                      setSelectedFolderId(folder.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className="flex-1 min-w-0 flex items-center justify-between gap-2 pl-3 pr-1.5 py-2 lg:py-1.5 text-xs text-left"
+                  >
+                    <span className="flex items-center gap-2 min-w-0 truncate">
+                      <Folder className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{folder.name}</span>
                     </span>
-                  </span>
-                </button>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      {(folderDirectShares.length > 0 || sharedEntryCountInFolder > 0) && (
+                        <Share2
+                          className={`w-3 h-3 shrink-0 ${
+                            folderDirectShares.length > 0
+                              ? 'text-blue-700 dark:text-blue-400'
+                              : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                          aria-label={folderShareTitle}
+                        />
+                      )}
+                      <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                        {folder.entryCount}
+                      </span>
+                    </span>
+                  </button>
+                  {!folder.isRoot && (
+                    <div className="flex items-center pr-1 shrink-0 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:focus-within:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFolderModal({ mode: 'edit', folder });
+                          setMobileMenuOpen(false);
+                        }}
+                        title={`Ordner „${folder.name}“ bearbeiten`}
+                        aria-label={`Ordner ${folder.name} bearbeiten`}
+                        className="p-1.5 lg:p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white rounded transition-colors"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFolderModal({ mode: 'delete', folder });
+                          setMobileMenuOpen(false);
+                        }}
+                        title={`Ordner „${folder.name}“ löschen`}
+                        aria-label={`Ordner ${folder.name} löschen`}
+                        className="p-1.5 lg:p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -545,6 +592,8 @@ export default function App() {
               onSharesChanged={() => void loadOutgoingShares()}
               onOpenWebDav={() => setActiveSection('webdav')}
               onOpenShares={() => setActiveSection('shares')}
+              onEditFolder={(folder) => setFolderModal({ mode: 'edit', folder })}
+              onDeleteFolder={(folder) => setFolderModal({ mode: 'delete', folder })}
               createModalRequestNonce={createEntryNonce}
               focusEntryId={focusEntryId}
               onFocusEntryHandled={() => setFocusEntryId(null)}
@@ -662,6 +711,50 @@ export default function App() {
             setChangePasswordOpen(false);
             setPasswordPolicyWarning(false);
             setBannerNotice(msg);
+          }}
+        />
+      )}
+
+      {folderModal && vault && (
+        <FolderManageModal
+          mode={folderModal.mode}
+          folder={folderModal.folder}
+          allFolders={vault.folders}
+          folderShareCount={
+            outgoingShares.filter(
+              (s) => s.itemType === 'folder' && s.sourceItemId === folderModal.folder.id
+            ).length
+          }
+          onClose={() => setFolderModal(null)}
+          onRenamed={(updatedVault, _folderId, newName, updatedShareCount) => {
+            setVault(updatedVault);
+            setFolderModal(null);
+            if (updatedShareCount > 0) {
+              void loadOutgoingShares();
+            }
+            setBannerNotice(`Ordner wurde in „${newName}“ umbenannt.`);
+          }}
+          onDeleted={(updatedVault, deletedFolderId, movedToFolderId, movedEntriesCount, removedShareCount) => {
+            setVault(updatedVault);
+            if (selectedFolderId === deletedFolderId) {
+              setSelectedFolderId(movedToFolderId || 'all');
+            }
+            if (removedShareCount > 0) {
+              void loadOutgoingShares();
+            }
+            const deletedName = folderModal.folder.name;
+            setFolderModal(null);
+            if (movedEntriesCount > 0) {
+              const targetName =
+                updatedVault.folders.find((f) => f.id === movedToFolderId)?.name || 'Zielordner';
+              setBannerNotice(
+                `Ordner „${deletedName}“ wurde gelöscht (${movedEntriesCount} ${
+                  movedEntriesCount === 1 ? 'Eintrag' : 'Einträge'
+                } nach „${targetName}“ verschoben).`
+              );
+            } else {
+              setBannerNotice(`Ordner „${deletedName}“ wurde gelöscht.`);
+            }
           }}
         />
       )}

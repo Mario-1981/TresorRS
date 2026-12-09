@@ -195,10 +195,27 @@ export const api = {
       body: JSON.stringify({ name }),
     }),
 
-  deleteFolder: (folderId: string) =>
-    apiRequest<{ vault: VaultPayload }>(`/api/vault/folders/${encodeURIComponent(folderId)}`, {
+  updateFolder: (folderId: string, name: string) =>
+    apiRequest<{ folderId: string; vault: VaultPayload; updatedShareCount: number }>(
+      `/api/vault/folders/${encodeURIComponent(folderId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ name }),
+      }
+    ),
+
+  deleteFolder: (folderId: string, moveToFolderId?: string) => {
+    const query = moveToFolderId
+      ? `?moveToFolderId=${encodeURIComponent(moveToFolderId)}`
+      : '';
+    return apiRequest<{
+      vault: VaultPayload;
+      movedEntriesCount: number;
+      removedShareCount: number;
+    }>(`/api/vault/folders/${encodeURIComponent(folderId)}${query}`, {
       method: 'DELETE',
-    }),
+    });
+  },
 
   previewVaultImport: (payload: {
     filename: string;

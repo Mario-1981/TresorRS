@@ -1,18 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Code2, Copy, FolderSync, Save, ShieldCheck } from 'lucide-react';
+import { Check, Copy, FolderSync, Save, ShieldCheck } from 'lucide-react';
 import { api } from '../api';
-import type { PublicUser, RustSourceFile, SsoConfig, VaultPolicyConfig } from '../types';
+import type { PublicUser, SsoConfig, VaultPolicyConfig } from '../types';
 import { formatDateTime } from '../utils/password';
 
 interface SsoArchitectureViewProps {
   currentUser: PublicUser;
 }
 
-type SubTab = 'sso' | 'policy' | 'rust';
+type SubTab = 'sso' | 'policy';
 
 export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
   const isAdmin = currentUser.role === 'admin';
-  const [tab, setTab] = useState<SubTab>(isAdmin ? 'sso' : 'rust');
+  const [tab, setTab] = useState<SubTab>('sso');
 
   // SSO Config state
   const [config, setConfig] = useState<SsoConfig | null>(null);
@@ -26,33 +26,18 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
   // Vault & WebDAV Policy state
   const [policy, setPolicy] = useState<VaultPolicyConfig | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
-
-  // Rust source inspector
-  const [rustFiles, setRustFiles] = useState<RustSourceFile[]>([]);
-  const [selectedRustFile, setSelectedRustFile] = useState<string>('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!isAdmin) return;
     const load = async () => {
       try {
-        const [rustRes, ssoRes, policyRes] = await Promise.all([
-          api.getRustFiles(),
-          isAdmin ? api.getSsoConfig() : Promise.resolve(null),
-          isAdmin ? api.getPolicy() : Promise.resolve(null),
-        ]);
-        setRustFiles(rustRes.files);
-        if (rustRes.files.length > 0) {
-          setSelectedRustFile(rustRes.files[0].path);
-        }
-        if (ssoRes) {
-          setConfig(ssoRes.config);
-          setSecretConfigured(ssoRes.oidcClientSecretConfigured);
-          setRedirectUri(ssoRes.redirectUri);
-          setSamlAcsUrl(ssoRes.samlAcsUrl);
-        }
-        if (policyRes) {
-          setPolicy(policyRes.policy);
-        }
+        const [ssoRes, policyRes] = await Promise.all([api.getSsoConfig(), api.getPolicy()]);
+        setConfig(ssoRes.config);
+        setSecretConfigured(ssoRes.oidcClientSecretConfigured);
+        setRedirectUri(ssoRes.redirectUri);
+        setSamlAcsUrl(ssoRes.samlAcsUrl);
+        setPolicy(policyRes.policy);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Konfiguration konnte nicht geladen werden');
       }
@@ -104,7 +89,13 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
     }
   };
 
-  const activeRustFile = rustFiles.find((f) => f.path === selectedRustFile) || rustFiles[0] || null;
+  if (!isAdmin) {
+    return (
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 text-xs text-slate-600 dark:text-slate-400">
+        Für die Verwaltung von SSO und KDBX4-/WebDAV-Richtlinien sind Administratorrechte erforderlich.
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -120,42 +111,27 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
       )}
 
       <div className="inline-flex items-center p-1 bg-slate-200/70 dark:bg-slate-800 rounded-md">
-        {isAdmin && (
-          <>
-            <button
-              type="button"
-              onClick={() => setTab('sso')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                tab === 'sso'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              SSO-Anbindung (OIDC / SAML)
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('policy')}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                tab === 'policy'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              KDBX4 &amp; WebDAV-Richtlinien
-            </button>
-          </>
-        )}
         <button
           type="button"
-          onClick={() => setTab('rust')}
+          onClick={() => setTab('sso')}
           className={`px-3.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-            tab === 'rust'
+            tab === 'sso'
               ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
           }`}
         >
-          Rust-Backend &amp; Self-Hosting ({rustFiles.length} Dateien)
+          SSO-Anbindung (OIDC / SAML)
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('policy')}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+            tab === 'policy'
+              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+          }`}
+        >
+          KDBX4 &amp; WebDAV-Richtlinien
         </button>
       </div>
 
@@ -436,80 +412,6 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
             </button>
           </div>
         </form>
-      )}
-
-      {/* RUST BACKEND SOURCE INSPECTOR */}
-      {tab === 'rust' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Code2 className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                  Native Rust-Server-Implementierung (Axum · keepass KDBX4 · dav-server · openidconnect)
-                </h2>
-              </div>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Der vollständige Rust-Quellcode befindet sich im Verzeichnis <code className="font-mono">/rust-backend</code>{' '}
-                und implementiert dasselbe API-, KDBX4- und WebDAV-Protokoll für den produktiven Self-Hosting-Betrieb mit{' '}
-                <code className="font-mono">cargo build --release</code> oder Docker.
-              </p>
-            </div>
-          </div>
-
-          <div className="grid lg:grid-cols-12 min-h-[460px]">
-            <div className="lg:col-span-3 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
-              {rustFiles.map((file) => (
-                <button
-                  key={file.path}
-                  type="button"
-                  onClick={() => setSelectedRustFile(file.path)}
-                  className={`w-full text-left px-4 py-2.5 text-xs font-mono transition-colors ${
-                    activeRustFile?.path === file.path
-                      ? 'bg-blue-50/80 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300 font-medium'
-                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
-                  }`}
-                >
-                  {file.path}
-                </button>
-              ))}
-            </div>
-
-            <div className="lg:col-span-9 flex flex-col">
-              {activeRustFile ? (
-                <>
-                  <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                    <span className="text-xs font-mono text-slate-600 dark:text-slate-400">
-                      {activeRustFile.path}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void copyText(activeRustFile.path, activeRustFile.content)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      {copiedKey === activeRustFile.path ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>Kopiert</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>Kopieren</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <pre className="p-4 text-xs font-mono bg-slate-950 text-slate-100 overflow-x-auto flex-1 max-h-[540px] leading-relaxed">
-                    {activeRustFile.content}
-                  </pre>
-                </>
-              ) : (
-                <div className="p-8 text-xs text-slate-500">Keine Rust-Quelldateien gefunden.</div>
-              )}
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

@@ -1287,6 +1287,37 @@ class VaultStore {
     await this.getDb().deleteShare(shareId);
   }
 
+  async syncRenamedFolderShares(ownerUserId: string, folderId: string, newFolderName: string): Promise<number> {
+    let updated = 0;
+    for (const share of this.shares.values()) {
+      if (share.ownerUserId === ownerUserId && share.itemType === 'folder' && share.sourceItemId === folderId) {
+        share.sourceLabel = newFolderName;
+        await this.getDb().upsertShare(share);
+        updated += 1;
+      }
+    }
+    return updated;
+  }
+
+  async cleanupDeletedFolderShares(ownerUserId: string, folderId: string): Promise<number> {
+    const toRemove: string[] = [];
+    for (const share of this.shares.values()) {
+      if (share.ownerUserId === ownerUserId && share.itemType === 'folder' && share.sourceItemId === folderId) {
+        toRemove.push(share.id);
+      }
+    }
+    for (const shareId of toRemove) {
+      this.shares.delete(shareId);
+      for (const [key, imp] of this.shareImports.entries()) {
+        if (imp.shareId === shareId) {
+          this.shareImports.delete(key);
+        }
+      }
+      await this.getDb().deleteShare(shareId);
+    }
+    return toRemove.length;
+  }
+
   toOutgoingShareDto(share: VaultShareRecord): OutgoingShareDto {
     let totalImports = 0;
     for (const imp of this.shareImports.values()) {

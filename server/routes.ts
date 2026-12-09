@@ -22,6 +22,7 @@ import {
   openKdbxBuffer,
   readKdbxAttachmentBytes,
   removeKdbxAttachment,
+  renameKdbxFolder,
   resolveKdbxShareSource,
   sanitizeAttachmentName,
   serializeKdbx,
@@ -706,22 +707,61 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.delete('/vault/folders/:folderId', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.put('/vault/folders/:folderId', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const folderId = String(req.params.folderId || '');
+      const name = String(req.body?.name || '').trim();
+      if (!name || name.length > 64) {
+        res.status(400).json({ error: 'Ordnername muss zwischen 1 und 64 Zeichen lang sein' });
+        return;
+      }
       const kdbxPassword = store.getUserKdbxPassword(user.id);
       const bytes = await store.readVaultBytes(user.id);
       const db = await openKdbxBuffer(bytes, kdbxPassword);
-      const removed = deleteKdbxFolder(db, folderId);
-      if (!removed) {
-        res.status(404).json({ error: 'Ordner nicht gefunden oder geschützt' });
+      const renamed = renameKdbxFolder(db, folderId, name);
+      if (!renamed) {
+        res.status(404).json({ error: 'Ordner nicht gefunden oder geschützter Stammordner' });
         return;
       }
       const nextBytes = await serializeKdbx(db);
       const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+      const updatedShareCount = await store.syncRenamedFolderShares(user.id, folderId, name);
       const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
-      res.json({ vault: payload });
+      res.json({ folderId, vault: payload, updatedShareCount });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Ordner konnte nicht umbenannt werden' });
+    }
+  });
+
+  router.delete('/vault/folders/:folderId', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const folderId = String(req.params.folderId || '');
+      const rawMoveTo =
+        typeof req.query.moveToFolderId === 'string'
+          ? req.query.moveToFolderId
+          : typeof req.body?.moveToFolderId === 'string'
+            ? req.body.moveToFolderId
+            : '';
+      const moveToFolderId = rawMoveTo.trim() || undefined;
+      const kdbxPassword = store.getUserKdbxPassword(user.id);
+      const bytes = await store.readVaultBytes(user.id);
+      const db = await openKdbxBuffer(bytes, kdbxPassword);
+      const result = deleteKdbxFolder(db, folderId, moveToFolderId);
+      if (!result.deleted) {
+        res.status(404).json({ error: 'Ordner nicht gefunden oder geschützter Stammordner' });
+        return;
+      }
+      const nextBytes = await serializeKdbx(db);
+      const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+      const removedShareCount = await store.cleanupDeletedFolderShares(user.id, folderId);
+      const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+      res.json({
+        vault: payload,
+        movedEntriesCount: result.movedCount,
+        removedShareCount,
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Ordner konnte nicht gelöscht werden' });
     }

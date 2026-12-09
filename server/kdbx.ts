@@ -1120,21 +1120,96 @@ export function deleteKdbxEntry(db: KdbxTypes.Kdbx, entryId: string): boolean {
 
 export function createKdbxFolder(db: KdbxTypes.Kdbx, name: string): string {
   const root = db.getDefaultGroup();
-  const group = db.createGroup(root, name.trim());
+  const trimmed = name.trim();
+  const group = db.createGroup(root, trimmed);
   return group.uuid.id;
 }
 
-export function deleteKdbxFolder(db: KdbxTypes.Kdbx, folderId: string): boolean {
+function isGroupDescendant(parent: KdbxTypes.KdbxGroup, candidateId: string): boolean {
+  if (parent.uuid.id === candidateId) return true;
+  for (const child of parent.groups) {
+    if (isGroupDescendant(child, candidateId)) return true;
+  }
+  return false;
+}
+
+function collectGroupEntriesRecursive(group: KdbxTypes.KdbxGroup, out: KdbxTypes.KdbxEntry[]): void {
+  for (const entry of group.entries) {
+    out.push(entry);
+  }
+  for (const child of group.groups) {
+    collectGroupEntriesRecursive(child, out);
+  }
+}
+
+export function renameKdbxFolder(db: KdbxTypes.Kdbx, folderId: string, newName: string): boolean {
   const root = db.getDefaultGroup();
-  if (root.uuid.id === folderId) {
+  const recycleBinId = db.meta.recycleBinUuid?.id;
+  if (root.uuid.id === folderId || (recycleBinId && recycleBinId === folderId)) {
     return false;
   }
   const group = findGroupById(root, folderId);
   if (!group) {
     return false;
   }
-  db.remove(group);
+  const trimmed = newName.trim();
+  if (!trimmed || trimmed.length > 64) {
+    throw new Error('Ordnername muss zwischen 1 und 64 Zeichen lang sein');
+  }
+  const lower = trimmed.toLowerCase();
+  const checkDuplicate = (g: KdbxTypes.KdbxGroup, isRoot: boolean): boolean => {
+    if (recycleBinId && g.uuid.id === recycleBinId) return false;
+    if (!isRoot && g.uuid.id !== folderId && (g.name || '').trim().toLowerCase() === lower) {
+      return true;
+    }
+    return g.groups.some((child) => checkDuplicate(child, false));
+  };
+  if (checkDuplicate(root, true)) {
+    throw new Error(`Ein Ordner mit dem Namen „${trimmed}“ existiert bereits`);
+  }
+  group.name = trimmed;
+  group.times.update();
   return true;
+}
+
+export function deleteKdbxFolder(
+  db: KdbxTypes.Kdbx,
+  folderId: string,
+  moveToFolderId?: string
+): { deleted: boolean; movedCount: number } {
+  const root = db.getDefaultGroup();
+  const recycleBinId = db.meta.recycleBinUuid?.id;
+  if (root.uuid.id === folderId || (recycleBinId && recycleBinId === folderId)) {
+    return { deleted: false, movedCount: 0 };
+  }
+  const group = findGroupById(root, folderId);
+  if (!group) {
+    return { deleted: false, movedCount: 0 };
+  }
+
+  let movedCount = 0;
+  if (moveToFolderId && moveToFolderId.trim()) {
+    const targetId = moveToFolderId.trim();
+    if (recycleBinId && targetId === recycleBinId) {
+      throw new Error('Ungültiger Zielordner');
+    }
+    if (isGroupDescendant(group, targetId)) {
+      throw new Error('Einträge können nicht in den zu löschenden Ordner selbst verschoben werden');
+    }
+    const targetGroup = findGroupById(root, targetId);
+    if (!targetGroup) {
+      throw new Error('Zielordner zum Verschieben der Einträge wurde nicht gefunden');
+    }
+    const entriesToMove: KdbxTypes.KdbxEntry[] = [];
+    collectGroupEntriesRecursive(group, entriesToMove);
+    for (const entry of entriesToMove) {
+      db.move(entry, targetGroup);
+      movedCount += 1;
+    }
+  }
+
+  db.remove(group);
+  return { deleted: true, movedCount };
 }
 
 export function filterVaultEntryByShareFields(

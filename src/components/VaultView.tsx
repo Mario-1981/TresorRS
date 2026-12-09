@@ -32,6 +32,7 @@ import type {
   ShareFieldOptions,
   ShareItemType,
   VaultEntry,
+  VaultFolder,
   VaultPayload,
 } from '../types';
 import {
@@ -69,6 +70,8 @@ interface VaultViewProps {
   onSharesChanged: () => void;
   onOpenWebDav: () => void;
   onOpenShares: () => void;
+  onEditFolder?: (folder: VaultFolder) => void;
+  onDeleteFolder?: (folder: VaultFolder) => void;
   createModalRequestNonce: number;
   focusEntryId?: string | null;
   onFocusEntryHandled?: () => void;
@@ -102,6 +105,8 @@ export function VaultView({
   onSharesChanged,
   onOpenWebDav,
   onOpenShares,
+  onEditFolder,
+  onDeleteFolder,
   createModalRequestNonce,
   focusEntryId,
   onFocusEntryHandled,
@@ -549,6 +554,36 @@ export function VaultView({
             </form>
           ) : (
             <>
+              {(() => {
+                const activeFolder =
+                  selectedFolderId !== 'all'
+                    ? vault?.folders.find((f) => f.id === selectedFolderId) || null
+                    : null;
+                return (
+                  <>
+                    {activeFolder && !activeFolder.isRoot && onEditFolder && (
+                      <button
+                        type="button"
+                        onClick={() => onEditFolder(activeFolder)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Ordner umbenennen</span>
+                      </button>
+                    )}
+                    {activeFolder && !activeFolder.isRoot && onDeleteFolder && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteFolder(activeFolder)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-red-50/70 dark:hover:bg-red-950/30 rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Ordner löschen</span>
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
               {currentUser.effectiveCanShare && selectedFolderId !== 'all' && (
                 <button
                   type="button"

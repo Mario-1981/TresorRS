@@ -1083,7 +1083,7 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                     ) : (
                       <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md text-xs text-slate-600 dark:text-slate-400">
                         Single Sign-On ist deaktiviert. Benutzer melden sich zunächst lokal an — SSO lässt sich
-                        jederzeit im Admin-Bereich unter <em>SSO &amp; Rust-Backend</em> aktivieren.
+                        jederzeit im Admin-Bereich unter <em>SSO &amp; Richtlinien</em> aktivieren.
                       </div>
                     )}
                   </div>
