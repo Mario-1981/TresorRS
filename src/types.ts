@@ -135,9 +135,19 @@ export interface VaultAutoType {
 }
 
 export interface VaultHistoryItem {
+  index: number;
   modifiedAt: string;
   title: string;
   username: string;
+  password: string;
+  url: string;
+  notes: string;
+  totpSecret: string;
+  tags: string[];
+  customFields: VaultCustomField[];
+  attachmentNames: string[];
+  expires: boolean;
+  expiryTime: string | null;
 }
 
 export interface VaultEntry {

@@ -148,6 +148,30 @@ export const api = {
       }
     ),
 
+  restoreEntryHistory: (entryId: string, historyIndex: number) =>
+    apiRequest<{ entryId: string; vault: VaultPayload }>(
+      `/api/vault/entries/${encodeURIComponent(entryId)}/history/${historyIndex}/restore`,
+      {
+        method: 'POST',
+      }
+    ),
+
+  deleteEntryHistoryItem: (entryId: string, historyIndex: number) =>
+    apiRequest<{ entryId: string; vault: VaultPayload }>(
+      `/api/vault/entries/${encodeURIComponent(entryId)}/history/${historyIndex}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  clearEntryHistory: (entryId: string) =>
+    apiRequest<{ entryId: string; removedCount: number; vault: VaultPayload }>(
+      `/api/vault/entries/${encodeURIComponent(entryId)}/history`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
   restoreRecycledEntry: (entryId: string, targetFolderId?: string) =>
     apiRequest<{ vault: VaultPayload; targetFolderId: string }>(
       `/api/vault/recycle-bin/entries/${encodeURIComponent(entryId)}/restore`,

@@ -5,9 +5,11 @@ import {
   applyShareRevokeRotations,
   buildKdbxPreviewItems,
   buildShareRevokePlanEntries,
+  clearKdbxEntryHistory,
   cloneKdbxEntriesIntoTarget,
   createKdbxFolder,
   deleteKdbxEntry,
+  deleteKdbxEntryHistoryItem,
   deleteKdbxFolder,
   deleteKdbxRecycledFolder,
   emptyKdbxRecycleBin,
@@ -25,6 +27,7 @@ import {
   renameKdbxFolder,
   resolveKdbxShareSource,
   restoreKdbxEntry,
+  restoreKdbxEntryHistory,
   restoreKdbxFolder,
   sanitizeAttachmentName,
   serializeKdbx,
@@ -749,6 +752,106 @@ export function createApiRouter(): express.Router {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Eintrag konnte nicht gelöscht werden' });
     }
   });
+
+  // --- KDBX4 Entry History (KeePassXC-kompatibler Änderungsverlauf) ---
+  router.post(
+    '/vault/entries/:entryId/history/:historyIndex/restore',
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const user = req.authUser!;
+        const entryId = String(req.params.entryId || '');
+        const rawIndex = String(req.params.historyIndex || '');
+        if (!/^\d+$/.test(rawIndex)) {
+          res.status(400).json({ error: 'Ungültiger Verlaufsindex' });
+          return;
+        }
+        const historyIndex = Number.parseInt(rawIndex, 10);
+        const kdbxPassword = store.getUserKdbxPassword(user.id);
+        const bytes = await store.readVaultBytes(user.id);
+        const db = await openKdbxBuffer(bytes, kdbxPassword);
+
+        const restored = restoreKdbxEntryHistory(db, entryId, historyIndex);
+        if (!restored) {
+          res.status(404).json({ error: 'Verlaufsversion nicht gefunden' });
+          return;
+        }
+
+        const nextBytes = await serializeKdbx(db);
+        const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+        const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+        res.json({ entryId, vault: payload });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Version konnte nicht wiederhergestellt werden',
+        });
+      }
+    }
+  );
+
+  router.delete(
+    '/vault/entries/:entryId/history/:historyIndex',
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const user = req.authUser!;
+        const entryId = String(req.params.entryId || '');
+        const rawIndex = String(req.params.historyIndex || '');
+        if (!/^\d+$/.test(rawIndex)) {
+          res.status(400).json({ error: 'Ungültiger Verlaufsindex' });
+          return;
+        }
+        const historyIndex = Number.parseInt(rawIndex, 10);
+        const kdbxPassword = store.getUserKdbxPassword(user.id);
+        const bytes = await store.readVaultBytes(user.id);
+        const db = await openKdbxBuffer(bytes, kdbxPassword);
+
+        const deleted = deleteKdbxEntryHistoryItem(db, entryId, historyIndex);
+        if (!deleted) {
+          res.status(404).json({ error: 'Verlaufsversion nicht gefunden' });
+          return;
+        }
+
+        const nextBytes = await serializeKdbx(db);
+        const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+        const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+        res.json({ entryId, vault: payload });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Verlaufsversion konnte nicht gelöscht werden',
+        });
+      }
+    }
+  );
+
+  router.delete(
+    '/vault/entries/:entryId/history',
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const user = req.authUser!;
+        const entryId = String(req.params.entryId || '');
+        const kdbxPassword = store.getUserKdbxPassword(user.id);
+        const bytes = await store.readVaultBytes(user.id);
+        const db = await openKdbxBuffer(bytes, kdbxPassword);
+
+        const result = clearKdbxEntryHistory(db, entryId);
+        if (!result.cleared) {
+          res.status(404).json({ error: 'Eintrag nicht gefunden' });
+          return;
+        }
+
+        const nextBytes = await serializeKdbx(db);
+        const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+        const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+        res.json({ entryId, removedCount: result.removedCount, vault: payload });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Verlauf konnte nicht geleert werden',
+        });
+      }
+    }
+  );
 
   // --- KDBX4 Recycle Bin (Papierkorb) ---
   router.post(

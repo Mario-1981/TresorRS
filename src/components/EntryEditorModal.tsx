@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import {
   FileKey2,
   Fingerprint,
+  History,
   Paperclip,
   Plus,
   RefreshCw,
@@ -25,8 +26,9 @@ import {
   formatBytes,
   generateSecurePassword,
 } from '../utils/password';
+import { EntryHistoryPanel } from './EntryHistoryPanel';
 
-type EditorTab = 'general' | 'properties' | 'attachments' | 'ssh' | 'passkey' | 'advanced';
+type EditorTab = 'general' | 'properties' | 'attachments' | 'ssh' | 'passkey' | 'advanced' | 'history';
 
 interface PendingAttachment {
   name: string;
@@ -41,6 +43,11 @@ interface EntryEditorModalProps {
   editingEntry: VaultEntry | null;
   onClose: () => void;
   onSaved: (entryId: string, vault: VaultPayload) => void;
+  onHistoryUpdated?: (
+    vault: VaultPayload,
+    message?: string,
+    action?: 'restore' | 'delete' | 'clear'
+  ) => void;
 }
 
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
@@ -81,6 +88,7 @@ export function EntryEditorModal({
   editingEntry,
   onClose,
   onSaved,
+  onHistoryUpdated,
 }: EntryEditorModalProps) {
   const [activeTab, setActiveTab] = useState<EditorTab>('general');
 
@@ -369,6 +377,16 @@ export function EntryEditorModal({
       label: 'Erweitert',
       icon: <FileKey2 className="w-3.5 h-3.5" />,
     },
+    ...(editingEntry
+      ? [
+          {
+            id: 'history' as EditorTab,
+            label: 'Verlauf',
+            count: editingEntry.historyCount || undefined,
+            icon: <History className="w-3.5 h-3.5" />,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -1275,6 +1293,18 @@ export function EntryEditorModal({
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+
+            {/* TAB 7: HISTORY (KEEPASSXC VERLAUF) */}
+            {activeTab === 'history' && editingEntry && (
+              <div className="space-y-3">
+                <EntryHistoryPanel
+                  entry={editingEntry}
+                  onVaultUpdated={(updatedVault, message, action) => {
+                    onHistoryUpdated?.(updatedVault, message, action);
+                  }}
+                />
               </div>
             )}
           </div>

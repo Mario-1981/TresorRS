@@ -45,6 +45,7 @@ import {
   isSafeHttpUrl,
 } from '../utils/password';
 import { EntryEditorModal } from './EntryEditorModal';
+import { EntryHistoryPanel } from './EntryHistoryPanel';
 import { ImportVaultModal } from './ImportVaultModal';
 import { ShareItemModal } from './ShareItemModal';
 
@@ -120,6 +121,7 @@ export function VaultView({
   const [revealedPassword, setRevealedPassword] = useState(false);
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
   const [previewAttachmentName, setPreviewAttachmentName] = useState<string | null>(null);
+  const [showHistorySection, setShowHistorySection] = useState(false);
   const [showAdvancedDetails, setShowAdvancedDetails] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [totpTick, setTotpTick] = useState(0);
@@ -287,6 +289,7 @@ export function VaultView({
     setRevealedPassword(false);
     setRevealedKeys({});
     setPreviewAttachmentName(null);
+    setShowHistorySection(false);
     setShowAdvancedDetails(false);
     setConfirmPurgeEntryId(null);
   }, [selectedEntry?.id]);
@@ -2051,7 +2054,43 @@ export function VaultView({
                 )}
               </div>
 
-              {/* AUTO-TYPE & HISTORY COLLAPSIBLE */}
+              {/* HISTORY SECTION (KEEPASSXC VERLAUF) */}
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowHistorySection((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs font-semibold text-slate-900 dark:text-slate-100 hover:text-blue-700 dark:hover:text-blue-400 transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {showHistorySection ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                    )}
+                    <History className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Verlauf</span>
+                  </span>
+                  <span className="font-mono tabular-nums text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    {selectedEntry.historyCount} {selectedEntry.historyCount === 1 ? 'Version' : 'Versionen'}
+                  </span>
+                </button>
+
+                {showHistorySection && (
+                  <EntryHistoryPanel
+                    entry={selectedEntry}
+                    readOnly={isRecycleBin}
+                    compact
+                    onVaultUpdated={(updatedVault, message) => {
+                      onVaultUpdated(updatedVault);
+                      if (message) {
+                        setRecycleNotice({ text: message });
+                      }
+                    }}
+                  />
+                )}
+              </div>
+
+              {/* AUTO-TYPE & URL-OVERRIDE COLLAPSIBLE */}
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
                 <button
                   type="button"
@@ -2064,11 +2103,10 @@ export function VaultView({
                     ) : (
                       <ChevronRight className="w-3.5 h-3.5" />
                     )}
-                    <span>Auto-Type, URL-Override & Verlauf</span>
+                    <span>Auto-Type & URL-Override</span>
                   </span>
                   <span className="font-mono tabular-nums text-[11px]">
-                    {selectedEntry.autoType.enabled ? 'Auto-Type aktiv' : 'Auto-Type aus'} ·{' '}
-                    {selectedEntry.historyCount} {selectedEntry.historyCount === 1 ? 'Version' : 'Versionen'}
+                    {selectedEntry.autoType.enabled ? 'Auto-Type aktiv' : 'Auto-Type aus'}
                   </span>
                 </button>
 
@@ -2096,28 +2134,6 @@ export function VaultView({
                         </div>
                       )}
                     </div>
-
-                    {selectedEntry.history.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400 font-medium">
-                          <History className="w-3.5 h-3.5" />
-                          <span>Änderungsverlauf ({selectedEntry.historyCount})</span>
-                        </div>
-                        <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden">
-                          {selectedEntry.history.map((h, i) => (
-                            <div
-                              key={`${h.modifiedAt}-${i}`}
-                              className="px-3 py-1.5 bg-slate-50 dark:bg-slate-950 flex items-center justify-between gap-2 text-[11px]"
-                            >
-                              <span className="text-slate-700 dark:text-slate-300 truncate">{h.title}</span>
-                              <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
-                                {formatDateTime(h.modifiedAt)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
                   </div>
                 )}
               </div>
@@ -2142,6 +2158,18 @@ export function VaultView({
             onVaultUpdated(updatedVault);
             setSelectedEntryId(entryId);
             setEditorOpen(false);
+          }}
+          onHistoryUpdated={(updatedVault, message, action) => {
+            onVaultUpdated(updatedVault);
+            if (message) {
+              setRecycleNotice({ text: message });
+            }
+            if (action === 'restore') {
+              setEditorOpen(false);
+            } else if (editingEntry) {
+              const refreshed = updatedVault.entries.find((e) => e.id === editingEntry.id) || null;
+              setEditingEntry(refreshed);
+            }
           }}
         />
       )}

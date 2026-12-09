@@ -809,13 +809,48 @@ function buildVaultEntryDto(
   const { attachments, sshKey } = extractAttachmentsAndSshKey(entry);
 
   const history: VaultHistoryItemDto[] = (entry.history || [])
-    .slice(-10)
-    .reverse()
-    .map((h) => ({
-      modifiedAt: h.times.lastModTime?.toISOString() || modifiedAt,
-      title: readFieldString(h.fields.get('Title')) || 'Unbenannter Eintrag',
-      username: readFieldString(h.fields.get('UserName')),
-    }));
+    .map((h, index) => {
+      const hCustomFields: VaultCustomField[] = [];
+      for (const [key, val] of h.fields.entries()) {
+        if (!STANDARD_FIELDS.has(key) && !PASSKEY_FIELD_SET.has(key)) {
+          hCustomFields.push({
+            key,
+            value: readFieldString(val),
+            protected: val instanceof kdbxweb.ProtectedValue,
+          });
+        }
+      }
+      const hRawOtp = readFieldString(
+        h.fields.get('otp') ||
+          h.fields.get('TOTP') ||
+          h.fields.get('TimeOtp-Secret-Base32') ||
+          h.fields.get('TOTP Seed')
+      );
+      const hTags = Array.isArray(h.tags)
+        ? h.tags.filter((t) => Boolean(t) && t !== 'Favorit')
+        : [];
+      const hAttachments = Array.from(h.binaries.keys()).filter(
+        (name) => name !== 'KeeAgent.settings'
+      );
+
+      return {
+        index,
+        modifiedAt: h.times.lastModTime?.toISOString() || modifiedAt,
+        title: readFieldString(h.fields.get('Title')) || 'Unbenannter Eintrag',
+        username: readFieldString(h.fields.get('UserName')),
+        password: readFieldString(h.fields.get('Password')),
+        url: readFieldString(h.fields.get('URL')),
+        notes: readFieldString(h.fields.get('Notes')),
+        totpSecret: parseTotpSecret(hRawOtp),
+        tags: hTags,
+        customFields: hCustomFields,
+        attachmentNames: hAttachments,
+        expires: Boolean(h.times.expires),
+        expiryTime:
+          h.times.expires && h.times.expiryTime ? h.times.expiryTime.toISOString() : null,
+      };
+    })
+    .reverse();
 
   const autoType: VaultAutoTypeDto = {
     enabled: entry.autoType?.enabled !== false,
@@ -1222,6 +1257,82 @@ export function deleteKdbxEntry(
   db.createRecycleBin();
   db.remove(found.entry);
   return { deleted: true, permanent: false };
+}
+
+export function restoreKdbxEntryHistory(
+  db: KdbxTypes.Kdbx,
+  entryId: string,
+  historyIndex: number
+): boolean {
+  if (!Number.isInteger(historyIndex) || historyIndex < 0) {
+    throw new Error('Ungültiger Verlaufsindex');
+  }
+  const root = db.getDefaultGroup();
+  const found = findEntryWithGroup(root, entryId);
+  if (!found) {
+    return false;
+  }
+  if (isGroupInsideRecycleBin(db, found.group)) {
+    throw new Error('Einträge im Papierkorb müssen zuerst wiederhergestellt werden');
+  }
+  const entry = found.entry;
+  if (historyIndex >= entry.history.length) {
+    return false;
+  }
+
+  const snapshot = entry.history[historyIndex];
+  // Archive current version first (KeePassXC behavior) so nothing is lost
+  entry.pushHistory();
+  entry.copyFrom(snapshot);
+  entry.times.update();
+  return true;
+}
+
+export function deleteKdbxEntryHistoryItem(
+  db: KdbxTypes.Kdbx,
+  entryId: string,
+  historyIndex: number
+): boolean {
+  if (!Number.isInteger(historyIndex) || historyIndex < 0) {
+    throw new Error('Ungültiger Verlaufsindex');
+  }
+  const root = db.getDefaultGroup();
+  const found = findEntryWithGroup(root, entryId);
+  if (!found) {
+    return false;
+  }
+  if (isGroupInsideRecycleBin(db, found.group)) {
+    throw new Error('Einträge im Papierkorb müssen zuerst wiederhergestellt werden');
+  }
+  const entry = found.entry;
+  if (historyIndex >= entry.history.length) {
+    return false;
+  }
+
+  entry.removeHistory(historyIndex, 1);
+  entry.times.update();
+  return true;
+}
+
+export function clearKdbxEntryHistory(
+  db: KdbxTypes.Kdbx,
+  entryId: string
+): { cleared: boolean; removedCount: number } {
+  const root = db.getDefaultGroup();
+  const found = findEntryWithGroup(root, entryId);
+  if (!found) {
+    return { cleared: false, removedCount: 0 };
+  }
+  if (isGroupInsideRecycleBin(db, found.group)) {
+    throw new Error('Einträge im Papierkorb müssen zuerst wiederhergestellt werden');
+  }
+  const entry = found.entry;
+  const removedCount = entry.history.length;
+  if (removedCount > 0) {
+    entry.removeHistory(0, removedCount);
+    entry.times.update();
+  }
+  return { cleared: true, removedCount };
 }
 
 export function restoreKdbxEntry(
