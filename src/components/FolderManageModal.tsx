@@ -303,7 +303,8 @@ export function FolderManageModal({
                         löschen
                       </div>
                       <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                        Die Einträge werden dauerhaft aus der aktiven Datenbank entfernt.
+                        Ordner und Einträge werden in den KDBX4-Papierkorb verschoben und können dort wiederhergestellt
+                        oder endgültig gelöscht werden.
                       </p>
                     </div>
                   </div>
@@ -311,7 +312,7 @@ export function FolderManageModal({
               </div>
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Dieser Ordner ist leer und kann direkt entfernt werden.
+                Dieser Ordner ist leer und wird in den KDBX4-Papierkorb verschoben.
               </p>
             )}
 

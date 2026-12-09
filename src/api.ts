@@ -140,10 +140,46 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  deleteEntry: (entryId: string) =>
-    apiRequest<{ vault: VaultPayload }>(`/api/vault/entries/${encodeURIComponent(entryId)}`, {
-      method: 'DELETE',
-    }),
+  deleteEntry: (entryId: string, permanent = false) =>
+    apiRequest<{ vault: VaultPayload; permanent: boolean }>(
+      `/api/vault/entries/${encodeURIComponent(entryId)}${permanent ? '?permanent=true' : ''}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  restoreRecycledEntry: (entryId: string, targetFolderId?: string) =>
+    apiRequest<{ vault: VaultPayload; targetFolderId: string }>(
+      `/api/vault/recycle-bin/entries/${encodeURIComponent(entryId)}/restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify(targetFolderId ? { targetFolderId } : {}),
+      }
+    ),
+
+  restoreRecycledFolder: (folderId: string) =>
+    apiRequest<{ vault: VaultPayload; folderName: string }>(
+      `/api/vault/recycle-bin/folders/${encodeURIComponent(folderId)}/restore`,
+      {
+        method: 'POST',
+      }
+    ),
+
+  deleteRecycledFolder: (folderId: string) =>
+    apiRequest<{ vault: VaultPayload }>(
+      `/api/vault/recycle-bin/folders/${encodeURIComponent(folderId)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  emptyRecycleBin: () =>
+    apiRequest<{ vault: VaultPayload; deletedEntries: number; deletedFolders: number }>(
+      '/api/vault/recycle-bin',
+      {
+        method: 'DELETE',
+      }
+    ),
 
   uploadAttachment: (
     entryId: string,

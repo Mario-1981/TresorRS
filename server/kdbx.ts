@@ -20,6 +20,8 @@ import {
   type VaultPasskeyDto,
   type VaultPayload,
   type VaultPolicyConfig,
+  type VaultRecycleBinDto,
+  type VaultRecycleBinFolderDto,
   type VaultSshKeyDto,
 } from './types.ts';
 import { buildDuplicateKey, MAX_IMPORT_ENTRIES } from './importer.ts';
@@ -778,6 +780,99 @@ function extractAttachmentsAndSshKey(entry: KdbxTypes.KdbxEntry): {
   return { attachments, sshKey };
 }
 
+function buildVaultEntryDto(
+  entry: KdbxTypes.KdbxEntry,
+  groupId: string,
+  folderName: string,
+  modifiedAt: string,
+  includeDeletedAt = false
+): VaultEntryDto {
+  const customFields: VaultCustomField[] = [];
+  for (const [key, val] of entry.fields.entries()) {
+    if (!STANDARD_FIELDS.has(key) && !PASSKEY_FIELD_SET.has(key)) {
+      customFields.push({
+        key,
+        value: readFieldString(val),
+        protected: val instanceof kdbxweb.ProtectedValue,
+      });
+    }
+  }
+
+  const rawOtp = readFieldString(
+    entry.fields.get('otp') ||
+      entry.fields.get('TOTP') ||
+      entry.fields.get('TimeOtp-Secret-Base32') ||
+      entry.fields.get('TOTP Seed')
+  );
+  const tags = Array.isArray(entry.tags) ? entry.tags.filter(Boolean) : [];
+  const passkey = extractPasskey(entry);
+  const { attachments, sshKey } = extractAttachmentsAndSshKey(entry);
+
+  const history: VaultHistoryItemDto[] = (entry.history || [])
+    .slice(-10)
+    .reverse()
+    .map((h) => ({
+      modifiedAt: h.times.lastModTime?.toISOString() || modifiedAt,
+      title: readFieldString(h.fields.get('Title')) || 'Unbenannter Eintrag',
+      username: readFieldString(h.fields.get('UserName')),
+    }));
+
+  const autoType: VaultAutoTypeDto = {
+    enabled: entry.autoType?.enabled !== false,
+    defaultSequence: entry.autoType?.defaultSequence || '',
+    items: Array.isArray(entry.autoType?.items)
+      ? entry.autoType.items.map((it) => ({
+          window: String(it.window || ''),
+          keystrokeSequence: String(it.keystrokeSequence || ''),
+        }))
+      : [],
+  };
+
+  const updatedAt = entry.times.lastModTime?.toISOString() || modifiedAt;
+  const deletedAt = includeDeletedAt
+    ? entry.times.locationChanged?.toISOString() || updatedAt
+    : undefined;
+
+  return {
+    id: entry.uuid.id,
+    folderId: groupId,
+    folderName,
+    title: readFieldString(entry.fields.get('Title')) || 'Unbenannter Eintrag',
+    username: readFieldString(entry.fields.get('UserName')),
+    password: readFieldString(entry.fields.get('Password')),
+    url: readFieldString(entry.fields.get('URL')),
+    notes: readFieldString(entry.fields.get('Notes')),
+    totpSecret: parseTotpSecret(rawOtp),
+    tags: tags.filter((t) => t !== 'Favorit'),
+    customFields,
+    attachments,
+    sshKey,
+    passkey,
+    expires: Boolean(entry.times.expires),
+    expiryTime: entry.times.expires && entry.times.expiryTime ? entry.times.expiryTime.toISOString() : null,
+    autoType,
+    overrideUrl: entry.overrideUrl || '',
+    historyCount: entry.history?.length || 0,
+    history,
+    customDataCount: entry.customData ? entry.customData.size : 0,
+    isFavorite: tags.includes('Favorit'),
+    createdAt: entry.times.creationTime?.toISOString() || modifiedAt,
+    updatedAt,
+    ...(deletedAt ? { deletedAt } : {}),
+  };
+}
+
+function getRecycleBinGroup(db: KdbxTypes.Kdbx): KdbxTypes.KdbxGroup | null {
+  if (!db.meta.recycleBinUuid) return null;
+  return db.getGroup(db.meta.recycleBinUuid) || null;
+}
+
+function isGroupInsideRecycleBin(db: KdbxTypes.Kdbx, group: KdbxTypes.KdbxGroup): boolean {
+  const recycleBin = getRecycleBinGroup(db);
+  if (!recycleBin) return false;
+  return isGroupDescendant(recycleBin, group.uuid.id);
+}
+
 export function extractVaultData(
   db: KdbxTypes.Kdbx,
   fileSizeBytes: number,
@@ -785,7 +880,8 @@ export function extractVaultData(
   etag: string
 ): VaultPayload {
   const root = db.getDefaultGroup();
-  const recycleBinId = db.meta.recycleBinUuid?.id;
+  const recycleBinId = db.meta.recycleBinUuid?.id || null;
+  const recycleBinGroup = getRecycleBinGroup(db);
 
   const folders: VaultFolderDto[] = [];
   const entries: VaultEntryDto[] = [];
@@ -795,82 +891,17 @@ export function extractVaultData(
       return;
     }
     const groupName = group.name || 'Tresor';
+    const displayFolderName = isRoot ? 'Allgemein' : groupName;
 
     folders.push({
       id: group.uuid.id,
-      name: isRoot ? 'Allgemein' : groupName,
+      name: displayFolderName,
       entryCount: group.entries.length,
       isRoot,
     });
 
     for (const entry of group.entries) {
-      const customFields: VaultCustomField[] = [];
-      for (const [key, val] of entry.fields.entries()) {
-        if (!STANDARD_FIELDS.has(key) && !PASSKEY_FIELD_SET.has(key)) {
-          customFields.push({
-            key,
-            value: readFieldString(val),
-            protected: val instanceof kdbxweb.ProtectedValue,
-          });
-        }
-      }
-
-      const rawOtp = readFieldString(
-        entry.fields.get('otp') ||
-          entry.fields.get('TOTP') ||
-          entry.fields.get('TimeOtp-Secret-Base32') ||
-          entry.fields.get('TOTP Seed')
-      );
-      const tags = Array.isArray(entry.tags) ? entry.tags.filter(Boolean) : [];
-      const passkey = extractPasskey(entry);
-      const { attachments, sshKey } = extractAttachmentsAndSshKey(entry);
-
-      const history: VaultHistoryItemDto[] = (entry.history || [])
-        .slice(-10)
-        .reverse()
-        .map((h) => ({
-          modifiedAt: h.times.lastModTime?.toISOString() || modifiedAt,
-          title: readFieldString(h.fields.get('Title')) || 'Unbenannter Eintrag',
-          username: readFieldString(h.fields.get('UserName')),
-        }));
-
-      const autoType: VaultAutoTypeDto = {
-        enabled: entry.autoType?.enabled !== false,
-        defaultSequence: entry.autoType?.defaultSequence || '',
-        items: Array.isArray(entry.autoType?.items)
-          ? entry.autoType.items.map((it) => ({
-              window: String(it.window || ''),
-              keystrokeSequence: String(it.keystrokeSequence || ''),
-            }))
-          : [],
-      };
-
-      entries.push({
-        id: entry.uuid.id,
-        folderId: group.uuid.id,
-        folderName: isRoot ? 'Allgemein' : groupName,
-        title: readFieldString(entry.fields.get('Title')) || 'Unbenannter Eintrag',
-        username: readFieldString(entry.fields.get('UserName')),
-        password: readFieldString(entry.fields.get('Password')),
-        url: readFieldString(entry.fields.get('URL')),
-        notes: readFieldString(entry.fields.get('Notes')),
-        totpSecret: parseTotpSecret(rawOtp),
-        tags: tags.filter((t) => t !== 'Favorit'),
-        customFields,
-        attachments,
-        sshKey,
-        passkey,
-        expires: Boolean(entry.times.expires),
-        expiryTime: entry.times.expires && entry.times.expiryTime ? entry.times.expiryTime.toISOString() : null,
-        autoType,
-        overrideUrl: entry.overrideUrl || '',
-        historyCount: entry.history?.length || 0,
-        history,
-        customDataCount: entry.customData ? entry.customData.size : 0,
-        isFavorite: tags.includes('Favorit'),
-        createdAt: entry.times.creationTime?.toISOString() || modifiedAt,
-        updatedAt: entry.times.lastModTime?.toISOString() || modifiedAt,
-      });
+      entries.push(buildVaultEntryDto(entry, group.uuid.id, displayFolderName, modifiedAt, false));
     }
 
     for (const child of group.groups) {
@@ -879,8 +910,65 @@ export function extractVaultData(
   };
 
   collectGroup(root, true);
-
   entries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  // Collect real KDBX4 Recycle Bin entries & deleted subfolders
+  const recycleBinEntries: VaultEntryDto[] = [];
+  const recycleBinFolders: VaultRecycleBinFolderDto[] = [];
+
+  if (recycleBinGroup) {
+    for (const entry of recycleBinGroup.entries) {
+      recycleBinEntries.push(
+        buildVaultEntryDto(entry, recycleBinGroup.uuid.id, 'Papierkorb', modifiedAt, true)
+      );
+    }
+
+    const collectRecycledSubgroup = (
+      group: KdbxTypes.KdbxGroup,
+      pathLabel: string
+    ): number => {
+      let count = 0;
+      for (const entry of group.entries) {
+        recycleBinEntries.push(
+          buildVaultEntryDto(entry, group.uuid.id, pathLabel, modifiedAt, true)
+        );
+        count += 1;
+      }
+      for (const child of group.groups) {
+        const childLabel = `${pathLabel} / ${child.name || 'Ordner'}`;
+        count += collectRecycledSubgroup(child, childLabel);
+      }
+      return count;
+    };
+
+    for (const deletedFolder of recycleBinGroup.groups) {
+      const folderName = deletedFolder.name || 'Unbenannter Ordner';
+      const entryCount = collectRecycledSubgroup(deletedFolder, `Papierkorb / ${folderName}`);
+      recycleBinFolders.push({
+        id: deletedFolder.uuid.id,
+        name: folderName,
+        entryCount,
+        deletedAt:
+          deletedFolder.times.locationChanged?.toISOString() ||
+          deletedFolder.times.lastModTime?.toISOString() ||
+          modifiedAt,
+      });
+    }
+  }
+
+  recycleBinEntries.sort((a, b) =>
+    (b.deletedAt || b.updatedAt).localeCompare(a.deletedAt || a.updatedAt)
+  );
+  recycleBinFolders.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+
+  const emptyRecycledFolders = recycleBinFolders.filter((f) => f.entryCount === 0).length;
+  const recycleBin: VaultRecycleBinDto = {
+    enabled: db.meta.recycleBinEnabled !== false,
+    folderId: recycleBinGroup?.uuid.id || recycleBinId,
+    entries: recycleBinEntries,
+    folders: recycleBinFolders,
+    itemCount: recycleBinEntries.length + emptyRecycledFolders,
+  };
 
   return {
     meta: {
@@ -896,6 +984,7 @@ export function extractVaultData(
     },
     folders,
     entries,
+    recycleBin,
   };
 }
 
@@ -954,13 +1043,18 @@ export interface UpsertEntryInput {
 
 export async function upsertKdbxEntry(db: KdbxTypes.Kdbx, input: UpsertEntryInput): Promise<string> {
   const root = db.getDefaultGroup();
-  const targetGroup = (input.folderId && findGroupById(root, input.folderId)) || root;
+  const candidateGroup = input.folderId ? findGroupById(root, input.folderId) : null;
+  const targetGroup =
+    candidateGroup && !isGroupInsideRecycleBin(db, candidateGroup) ? candidateGroup : root;
 
   let entry: KdbxTypes.KdbxEntry;
   if (input.id) {
     const found = findEntryWithGroup(root, input.id);
     if (!found) {
       throw new Error('Eintrag nicht gefunden');
+    }
+    if (isGroupInsideRecycleBin(db, found.group)) {
+      throw new Error('Einträge im Papierkorb müssen zuerst wiederhergestellt werden');
     }
     entry = found.entry;
     entry.pushHistory();
@@ -1108,14 +1202,135 @@ export function readKdbxAttachmentBytes(
   return { bytes, name: filename };
 }
 
-export function deleteKdbxEntry(db: KdbxTypes.Kdbx, entryId: string): boolean {
+export function deleteKdbxEntry(
+  db: KdbxTypes.Kdbx,
+  entryId: string,
+  options?: { permanent?: boolean }
+): { deleted: boolean; permanent: boolean } {
   const root = db.getDefaultGroup();
   const found = findEntryWithGroup(root, entryId);
   if (!found) {
+    return { deleted: false, permanent: false };
+  }
+
+  const alreadyInRecycleBin = isGroupInsideRecycleBin(db, found.group);
+  if (options?.permanent || alreadyInRecycleBin || db.meta.recycleBinEnabled === false) {
+    db.move(found.entry, null);
+    return { deleted: true, permanent: true };
+  }
+
+  db.createRecycleBin();
+  db.remove(found.entry);
+  return { deleted: true, permanent: false };
+}
+
+export function restoreKdbxEntry(
+  db: KdbxTypes.Kdbx,
+  entryId: string,
+  targetFolderId?: string
+): { restored: boolean; targetFolderId: string } {
+  const recycleBin = getRecycleBinGroup(db);
+  if (!recycleBin) {
+    return { restored: false, targetFolderId: '' };
+  }
+  const found = findEntryWithGroup(recycleBin, entryId);
+  if (!found) {
+    return { restored: false, targetFolderId: '' };
+  }
+
+  const root = db.getDefaultGroup();
+  let targetGroup: KdbxTypes.KdbxGroup = root;
+  if (targetFolderId && targetFolderId.trim()) {
+    const candidate = findGroupById(root, targetFolderId.trim());
+    if (!candidate || isGroupInsideRecycleBin(db, candidate)) {
+      throw new Error('Ungültiger Zielordner für die Wiederherstellung');
+    }
+    targetGroup = candidate;
+  }
+
+  db.move(found.entry, targetGroup);
+  return { restored: true, targetFolderId: targetGroup.uuid.id };
+}
+
+export function restoreKdbxFolder(
+  db: KdbxTypes.Kdbx,
+  folderId: string
+): { restored: boolean; folderName: string } {
+  const recycleBin = getRecycleBinGroup(db);
+  if (!recycleBin) {
+    return { restored: false, folderName: '' };
+  }
+  const group = recycleBin.groups.find((g) => g.uuid.id === folderId);
+  if (!group) {
+    return { restored: false, folderName: '' };
+  }
+
+  const root = db.getDefaultGroup();
+  const recycleBinId = recycleBin.uuid.id;
+  const activeNames = new Set<string>();
+  const collectActiveNames = (g: KdbxTypes.KdbxGroup, isRoot: boolean) => {
+    if (g.uuid.id === recycleBinId) return;
+    if (!isRoot && g.name) {
+      activeNames.add(g.name.trim().toLowerCase());
+    }
+    for (const child of g.groups) {
+      collectActiveNames(child, false);
+    }
+  };
+  collectActiveNames(root, true);
+
+  const baseName = (group.name || 'Ordner').trim() || 'Ordner';
+  let finalName = baseName;
+  if (activeNames.has(finalName.toLowerCase())) {
+    finalName = `${baseName} (wiederhergestellt)`;
+    let suffix = 2;
+    while (activeNames.has(finalName.toLowerCase())) {
+      finalName = `${baseName} (wiederhergestellt ${suffix})`;
+      suffix += 1;
+    }
+    group.name = finalName;
+    group.times.update();
+  }
+
+  db.move(group, root);
+  return { restored: true, folderName: finalName };
+}
+
+export function deleteKdbxRecycledFolder(db: KdbxTypes.Kdbx, folderId: string): boolean {
+  const recycleBin = getRecycleBinGroup(db);
+  if (!recycleBin) {
     return false;
   }
-  db.remove(found.entry);
+  const group = recycleBin.groups.find((g) => g.uuid.id === folderId);
+  if (!group) {
+    return false;
+  }
+  db.move(group, null);
   return true;
+}
+
+export function emptyKdbxRecycleBin(db: KdbxTypes.Kdbx): {
+  deletedEntries: number;
+  deletedFolders: number;
+} {
+  const recycleBin = getRecycleBinGroup(db);
+  if (!recycleBin) {
+    return { deletedEntries: 0, deletedFolders: 0 };
+  }
+
+  const nestedEntries: KdbxTypes.KdbxEntry[] = [];
+  collectGroupEntriesRecursive(recycleBin, nestedEntries);
+  const deletedEntries = nestedEntries.length;
+  const deletedFolders = recycleBin.groups.length;
+
+  for (const entry of [...recycleBin.entries]) {
+    db.move(entry, null);
+  }
+  for (const group of [...recycleBin.groups]) {
+    db.move(group, null);
+  }
+
+  return { deletedEntries, deletedFolders };
 }
 
 export function createKdbxFolder(db: KdbxTypes.Kdbx, name: string): string {
@@ -1149,7 +1364,7 @@ export function renameKdbxFolder(db: KdbxTypes.Kdbx, folderId: string, newName: 
     return false;
   }
   const group = findGroupById(root, folderId);
-  if (!group) {
+  if (!group || isGroupInsideRecycleBin(db, group)) {
     return false;
   }
   const trimmed = newName.trim();
@@ -1183,7 +1398,7 @@ export function deleteKdbxFolder(
     return { deleted: false, movedCount: 0 };
   }
   const group = findGroupById(root, folderId);
-  if (!group) {
+  if (!group || isGroupInsideRecycleBin(db, group)) {
     return { deleted: false, movedCount: 0 };
   }
 
@@ -1197,7 +1412,7 @@ export function deleteKdbxFolder(
       throw new Error('Einträge können nicht in den zu löschenden Ordner selbst verschoben werden');
     }
     const targetGroup = findGroupById(root, targetId);
-    if (!targetGroup) {
+    if (!targetGroup || isGroupInsideRecycleBin(db, targetGroup)) {
       throw new Error('Zielordner zum Verschieben der Einträge wurde nicht gefunden');
     }
     const entriesToMove: KdbxTypes.KdbxEntry[] = [];
@@ -1208,6 +1423,9 @@ export function deleteKdbxFolder(
     }
   }
 
+  if (db.meta.recycleBinEnabled !== false) {
+    db.createRecycleBin();
+  }
   db.remove(group);
   return { deleted: true, movedCount };
 }

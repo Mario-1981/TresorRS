@@ -12,12 +12,14 @@ import {
   EyeOff,
   FileText,
   Fingerprint,
+  Folder,
   FolderPlus,
   History,
   KeyRound,
   Paperclip,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   Share2,
   Star,
@@ -147,6 +149,19 @@ export function VaultView({
   const [newFolderName, setNewFolderName] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
 
+  // Recycle bin state
+  const isRecycleBin = selectedFolderId === 'trash';
+  const [recycleNotice, setRecycleNotice] = useState<{
+    text: string;
+    undoEntryId?: string;
+    undoFolderId?: string;
+  } | null>(null);
+  const [restoreTargetFolderId, setRestoreTargetFolderId] = useState<string>('');
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const [confirmPurgeEntryId, setConfirmPurgeEntryId] = useState<string | null>(null);
+  const [confirmPurgeFolderId, setConfirmPurgeFolderId] = useState<string | null>(null);
+  const [recycleBusy, setRecycleBusy] = useState(false);
+
   // Live 1s ticker for TOTP codes
   useEffect(() => {
     const id = window.setInterval(() => setTotpTick((t) => t + 1), 1000);
@@ -172,32 +187,50 @@ export function VaultView({
     }
   }, [focusEntryId, onFocusEntryHandled]);
 
-  // Return to list on mobile if folder switches
+  // Return to list on mobile & clear inline trash confirmations if folder switches
   useEffect(() => {
     setMobileDetailOpen(false);
+    setConfirmEmptyTrash(false);
+    setConfirmPurgeEntryId(null);
+    setConfirmPurgeFolderId(null);
   }, [selectedFolderId]);
+
+  // Keep restore target folder synced with available active folders (default: Allgemein / root)
+  useEffect(() => {
+    if (!vault || vault.folders.length === 0) return;
+    if (!restoreTargetFolderId || !vault.folders.some((f) => f.id === restoreTargetFolderId)) {
+      const rootFolder = vault.folders.find((f) => f.isRoot) || vault.folders[0];
+      setRestoreTargetFolderId(rootFolder.id);
+    }
+  }, [vault, restoreTargetFolderId]);
+
+  const recycleBinEntries = vault?.recycleBin?.entries ?? [];
+  const recycleBinFolders = vault?.recycleBin?.folders ?? [];
 
   const filteredEntries = useMemo(() => {
     if (!vault) return [];
     const q = search.trim().toLowerCase();
-    return vault.entries.filter((entry) => {
-      if (selectedFolderId !== 'all' && entry.folderId !== selectedFolderId) {
+    const sourceEntries = isRecycleBin ? recycleBinEntries : vault.entries;
+    return sourceEntries.filter((entry) => {
+      if (!isRecycleBin && selectedFolderId !== 'all' && entry.folderId !== selectedFolderId) {
         return false;
       }
-      const visibleAttachmentCount = entry.attachments.filter((a) => !a.isKeeAgentSettings).length;
-      if (filterMode === 'favorites' && !entry.isFavorite) return false;
-      if (filterMode === 'totp' && !entry.totpSecret) return false;
-      if (filterMode === 'ssh' && !entry.sshKey) return false;
-      if (filterMode === 'passkeys' && !entry.passkey) return false;
-      if (filterMode === 'shared') {
-        const isShared = outgoingShares.some(
-          (s) =>
-            (s.itemType === 'entry' && s.sourceItemId === entry.id) ||
-            (s.itemType === 'folder' && s.sourceItemId === entry.folderId)
-        );
-        if (!isShared) return false;
+      if (!isRecycleBin) {
+        const visibleAttachmentCount = entry.attachments.filter((a) => !a.isKeeAgentSettings).length;
+        if (filterMode === 'favorites' && !entry.isFavorite) return false;
+        if (filterMode === 'totp' && !entry.totpSecret) return false;
+        if (filterMode === 'ssh' && !entry.sshKey) return false;
+        if (filterMode === 'passkeys' && !entry.passkey) return false;
+        if (filterMode === 'shared') {
+          const isShared = outgoingShares.some(
+            (s) =>
+              (s.itemType === 'entry' && s.sourceItemId === entry.id) ||
+              (s.itemType === 'folder' && s.sourceItemId === entry.folderId)
+          );
+          if (!isShared) return false;
+        }
+        if (filterMode === 'attachments' && visibleAttachmentCount === 0) return false;
       }
-      if (filterMode === 'attachments' && visibleAttachmentCount === 0) return false;
       if (!q) return true;
       return (
         entry.title.toLowerCase().includes(q) ||
@@ -214,7 +247,7 @@ export function VaultView({
         Boolean(entry.sshKey?.attachmentName.toLowerCase().includes(q))
       );
     });
-  }, [vault, outgoingShares, search, selectedFolderId, filterMode]);
+  }, [vault, recycleBinEntries, isRecycleBin, outgoingShares, search, selectedFolderId, filterMode]);
 
   const sharesByEntryId = useMemo(() => {
     const map = new Map<string, OutgoingShare[]>();
@@ -239,7 +272,7 @@ export function VaultView({
   }, [outgoingShares]);
 
   const selectedFolderShares =
-    selectedFolderId !== 'all' ? sharesByFolderId.get(selectedFolderId) || [] : [];
+    !isRecycleBin && selectedFolderId !== 'all' ? sharesByFolderId.get(selectedFolderId) || [] : [];
 
   const selectedEntry = useMemo(() => {
     if (!vault) return null;
@@ -255,6 +288,7 @@ export function VaultView({
     setRevealedKeys({});
     setPreviewAttachmentName(null);
     setShowAdvancedDetails(false);
+    setConfirmPurgeEntryId(null);
   }, [selectedEntry?.id]);
 
   const liveTotp = useMemo(() => {
@@ -286,16 +320,113 @@ export function VaultView({
     setRevealedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const handleDeleteEntry = async (entry: VaultEntry) => {
+  const handleDeleteEntry = async (entry: VaultEntry, permanent = false) => {
     setActionError(null);
+    setRecycleBusy(true);
     try {
-      const res = await api.deleteEntry(entry.id);
+      const res = await api.deleteEntry(entry.id, permanent || isRecycleBin);
       onVaultUpdated(res.vault);
+      setConfirmPurgeEntryId(null);
       if (selectedEntryId === entry.id) {
         setSelectedEntryId(null);
       }
+      if (res.permanent) {
+        setRecycleNotice({
+          text: `„${entry.title}“ wurde endgültig aus der KDBX4-Datenbank gelöscht.`,
+        });
+      } else {
+        setRecycleNotice({
+          text: `„${entry.title}“ wurde in den Papierkorb verschoben.`,
+          undoEntryId: entry.id,
+          undoFolderId: entry.folderId,
+        });
+      }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Löschen fehlgeschlagen');
+    } finally {
+      setRecycleBusy(false);
+    }
+  };
+
+  const handleRestoreEntry = async (entryId: string, entryTitle?: string, targetFolderId?: string) => {
+    setActionError(null);
+    setRecycleBusy(true);
+    try {
+      const res = await api.restoreRecycledEntry(entryId, targetFolderId);
+      onVaultUpdated(res.vault);
+      setConfirmPurgeEntryId(null);
+      if (selectedEntryId === entryId) {
+        setSelectedEntryId(null);
+      }
+      const targetName =
+        res.vault.folders.find((f) => f.id === res.targetFolderId)?.name || 'Allgemein';
+      setRecycleNotice({
+        text: entryTitle
+          ? `„${entryTitle}“ wurde in den Ordner „${targetName}“ wiederhergestellt.`
+          : `Eintrag wurde in den Ordner „${targetName}“ wiederhergestellt.`,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Wiederherstellen fehlgeschlagen');
+    } finally {
+      setRecycleBusy(false);
+    }
+  };
+
+  const handleRestoreFolder = async (folderId: string) => {
+    setActionError(null);
+    setRecycleBusy(true);
+    try {
+      const res = await api.restoreRecycledFolder(folderId);
+      onVaultUpdated(res.vault);
+      setConfirmPurgeFolderId(null);
+      setRecycleNotice({
+        text: `Ordner „${res.folderName}“ wurde samt enthaltenen Einträgen wiederhergestellt.`,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Ordner konnte nicht wiederhergestellt werden');
+    } finally {
+      setRecycleBusy(false);
+    }
+  };
+
+  const handleDeleteRecycledFolder = async (folderId: string, folderName: string) => {
+    setActionError(null);
+    setRecycleBusy(true);
+    try {
+      const res = await api.deleteRecycledFolder(folderId);
+      onVaultUpdated(res.vault);
+      setConfirmPurgeFolderId(null);
+      setRecycleNotice({
+        text: `Ordner „${folderName}“ wurde endgültig aus dem Papierkorb gelöscht.`,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Endgültiges Löschen fehlgeschlagen');
+    } finally {
+      setRecycleBusy(false);
+    }
+  };
+
+  const handleEmptyRecycleBin = async () => {
+    setActionError(null);
+    setRecycleBusy(true);
+    try {
+      const res = await api.emptyRecycleBin();
+      onVaultUpdated(res.vault);
+      setConfirmEmptyTrash(false);
+      setSelectedEntryId(null);
+      setRecycleNotice({
+        text: `Papierkorb geleert (${res.deletedEntries} ${
+          res.deletedEntries === 1 ? 'Eintrag' : 'Einträge'
+        }${
+          res.deletedFolders > 0
+            ? `, ${res.deletedFolders} ${res.deletedFolders === 1 ? 'Ordner' : 'Ordner'}`
+            : ''
+        } endgültig entfernt).`,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Papierkorb konnte nicht geleert werden');
+    } finally {
+      setRecycleBusy(false);
     }
   };
 
@@ -485,140 +616,335 @@ export function VaultView({
         </div>
       )}
 
-      {/* Search, Segmented KeePassXC Filters & Folder Creator */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[260px]">
-          <div className="relative flex-1 min-w-[220px] max-w-sm">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Titel, Attribut, Anhang, Passkey oder Tag…"
-              className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-            />
-          </div>
-
-          <div className="inline-flex items-center p-1 bg-slate-200/70 dark:bg-slate-800 rounded-md overflow-x-auto max-w-full">
-            {(
-              [
-                ['all', 'Alle'],
-                ['favorites', 'Favoriten'],
-                ['shared', 'Geteilt'],
-                ['totp', '2FA'],
-                ['ssh', 'SSH-Keys'],
-                ['passkeys', 'Passkeys'],
-                ['attachments', 'Anhänge'],
-              ] as const
-            ).map(([key, label]) => (
+      {recycleNotice && (
+        <div className="p-3 text-xs text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md flex flex-wrap items-center justify-between gap-3">
+          <span>{recycleNotice.text}</span>
+          <div className="flex items-center gap-3 shrink-0">
+            {recycleNotice.undoEntryId && (
               <button
-                key={key}
                 type="button"
-                onClick={() => setFilterMode(key)}
-                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                  filterMode === key
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
+                disabled={recycleBusy}
+                onClick={() =>
+                  void handleRestoreEntry(
+                    recycleNotice.undoEntryId!,
+                    undefined,
+                    recycleNotice.undoFolderId
+                  )
+                }
+                className="inline-flex items-center gap-1 font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap disabled:opacity-50"
               >
-                {label}
+                <RotateCcw className="w-3 h-3" />
+                <span>Rückgängig</span>
               </button>
-            ))}
+            )}
+            {!isRecycleBin && recycleNotice.undoEntryId && (
+              <button
+                type="button"
+                onClick={() => onSelectFolder('trash')}
+                className="font-medium text-slate-700 dark:text-slate-300 hover:underline whitespace-nowrap"
+              >
+                Papierkorb öffnen
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setRecycleNotice(null)}
+              className="underline whitespace-nowrap"
+            >
+              Schließen
+            </button>
           </div>
         </div>
+      )}
 
-        <div className="flex items-center gap-2">
-          {newFolderOpen ? (
-            <form onSubmit={handleCreateFolder} className="flex items-center gap-2">
-              <input
-                type="text"
-                value={newFolderName}
-                onChange={(e) => setNewFolderName(e.target.value)}
-                placeholder="Ordnername"
-                autoFocus
-                className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-              />
-              <button
-                type="submit"
-                className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md whitespace-nowrap"
-              >
-                Anlegen
-              </button>
-              <button
-                type="button"
-                onClick={() => setNewFolderOpen(false)}
-                className="px-2 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-              >
-                Abbrechen
-              </button>
-            </form>
-          ) : (
-            <>
-              {(() => {
-                const activeFolder =
-                  selectedFolderId !== 'all'
-                    ? vault?.folders.find((f) => f.id === selectedFolderId) || null
-                    : null;
-                return (
+      {/* Search, Segmented KeePassXC Filters & Folder / Recycle Bin Controls */}
+      {isRecycleBin ? (
+        <div className="space-y-4">
+          <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0" />
+                <h1 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                  KDBX4-Papierkorb
+                </h1>
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  ({recycleBinEntries.length} {recycleBinEntries.length === 1 ? 'Eintrag' : 'Einträge'}
+                  {recycleBinFolders.length > 0 ? ` · ${recycleBinFolders.length} Ordner` : ''})
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Gelöschte Einträge und Ordner bleiben KeePassXC-kompatibel im Papierkorb, bis Sie sie wiederherstellen
+                oder endgültig entfernen.
+              </p>
+            </div>
+
+            {(recycleBinEntries.length > 0 || recycleBinFolders.length > 0) && (
+              <div className="flex items-center gap-2 shrink-0">
+                {confirmEmptyTrash ? (
                   <>
-                    {activeFolder && !activeFolder.isRoot && onEditFolder && (
-                      <button
-                        type="button"
-                        onClick={() => onEditFolder(activeFolder)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        <span>Ordner umbenennen</span>
-                      </button>
-                    )}
-                    {activeFolder && !activeFolder.isRoot && onDeleteFolder && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteFolder(activeFolder)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-red-50/70 dark:hover:bg-red-950/30 rounded-md transition-colors whitespace-nowrap shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Ordner löschen</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={recycleBusy}
+                      onClick={() => void handleEmptyRecycleBin()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md transition-colors whitespace-nowrap disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{recycleBusy ? 'Leere…' : 'Jetzt endgültig leeren'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={recycleBusy}
+                      onClick={() => setConfirmEmptyTrash(false)}
+                      className="px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
+                    >
+                      Abbrechen
+                    </button>
                   </>
-                );
-              })()}
-              {currentUser.effectiveCanShare && selectedFolderId !== 'all' && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setShareModalTarget({
-                      itemType: 'folder',
-                      sourceItemId: selectedFolderId,
-                    })
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-blue-50/70 dark:hover:bg-blue-950/30 rounded-md transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>Ordner teilen</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setImportModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Importieren</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setNewFolderOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
-              >
-                <FolderPlus className="w-3.5 h-3.5" />
-                <span>Ordner</span>
-              </button>
-            </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={recycleBusy}
+                    onClick={() => setConfirmEmptyTrash(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-red-50/70 dark:hover:bg-red-950/30 rounded-md transition-colors whitespace-nowrap disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Papierkorb leeren</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {recycleBinFolders.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Gelöschte Ordner ({recycleBinFolders.length})
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Wiederherstellen bringt den Ordner samt allen enthaltenen Einträgen zurück
+                </span>
+              </div>
+              <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                {recycleBinFolders.map((delFolder) => {
+                  const isConfirming = confirmPurgeFolderId === delFolder.id;
+                  return (
+                    <div
+                      key={delFolder.id}
+                      className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Folder className="w-4 h-4 text-slate-400 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {delFolder.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            <span className="font-mono tabular-nums">
+                              {delFolder.entryCount} {delFolder.entryCount === 1 ? 'Eintrag' : 'Einträge'}
+                            </span>
+                            <span aria-hidden="true"> · </span>
+                            <span>Gelöscht am {formatDateTime(delFolder.deletedAt)}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={recycleBusy}
+                          onClick={() => void handleRestoreFolder(delFolder.id)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 hover:bg-blue-100/70 dark:hover:bg-blue-950/50 rounded-md transition-colors whitespace-nowrap disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Ordner wiederherstellen</span>
+                        </button>
+                        {isConfirming ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={recycleBusy}
+                              onClick={() => void handleDeleteRecycledFolder(delFolder.id, delFolder.name)}
+                              className="px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md whitespace-nowrap disabled:opacity-50"
+                            >
+                              Endgültig löschen
+                            </button>
+                            <button
+                              type="button"
+                              disabled={recycleBusy}
+                              onClick={() => setConfirmPurgeFolderId(null)}
+                              className="px-2 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                            >
+                              Abbrechen
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={recycleBusy}
+                            onClick={() => setConfirmPurgeFolderId(delFolder.id)}
+                            className="p-1.5 text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+                            title="Ordner endgültig löschen"
+                            aria-label={`Ordner ${delFolder.name} endgültig löschen`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {recycleBinEntries.length > 0 && (
+            <div className="relative max-w-sm">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Im Papierkorb suchen…"
+                className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              />
+            </div>
           )}
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[260px]">
+            <div className="relative flex-1 min-w-[220px] max-w-sm">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Titel, Attribut, Anhang, Passkey oder Tag…"
+                className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              />
+            </div>
+
+            <div className="inline-flex items-center p-1 bg-slate-200/70 dark:bg-slate-800 rounded-md overflow-x-auto max-w-full">
+              {(
+                [
+                  ['all', 'Alle'],
+                  ['favorites', 'Favoriten'],
+                  ['shared', 'Geteilt'],
+                  ['totp', '2FA'],
+                  ['ssh', 'SSH-Keys'],
+                  ['passkeys', 'Passkeys'],
+                  ['attachments', 'Anhänge'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setFilterMode(key)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    filterMode === key
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {newFolderOpen ? (
+              <form onSubmit={handleCreateFolder} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  placeholder="Ordnername"
+                  autoFocus
+                  className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md whitespace-nowrap"
+                >
+                  Anlegen
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNewFolderOpen(false)}
+                  className="px-2 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                >
+                  Abbrechen
+                </button>
+              </form>
+            ) : (
+              <>
+                {(() => {
+                  const activeFolder =
+                    selectedFolderId !== 'all'
+                      ? vault?.folders.find((f) => f.id === selectedFolderId) || null
+                      : null;
+                  return (
+                    <>
+                      {activeFolder && !activeFolder.isRoot && onEditFolder && (
+                        <button
+                          type="button"
+                          onClick={() => onEditFolder(activeFolder)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          <span>Ordner umbenennen</span>
+                        </button>
+                      )}
+                      {activeFolder && !activeFolder.isRoot && onDeleteFolder && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteFolder(activeFolder)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 dark:text-red-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-red-50/70 dark:hover:bg-red-950/30 rounded-md transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Ordner löschen</span>
+                        </button>
+                      )}
+                    </>
+                  );
+                })()}
+                {currentUser.effectiveCanShare && selectedFolderId !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setShareModalTarget({
+                        itemType: 'folder',
+                        sourceItemId: selectedFolderId,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-blue-50/70 dark:hover:bg-blue-950/30 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>Ordner teilen</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setImportModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Importieren</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNewFolderOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  <span>Ordner</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Active Folder Share Notice */}
       {selectedFolderShares.length > 0 && (
@@ -654,24 +980,43 @@ export function VaultView({
         >
           {filteredEntries.length === 0 ? (
             <div className="p-12 text-center space-y-3">
-              <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                Keine passenden Tresoreinträge gefunden
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
-                Passen Sie den Suchbegriff oder Filter an oder legen Sie einen neuen KeePassXC-Eintrag direkt in Ihrer
-                KDBX4-Datenbank an.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingEntry(null);
-                  setEditorOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Neuen Eintrag erstellen</span>
-              </button>
+              {isRecycleBin ? (
+                <>
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    {recycleBinEntries.length === 0
+                      ? recycleBinFolders.length > 0
+                        ? 'Keine gelöschten Einträge im Papierkorb'
+                        : 'Der Papierkorb ist leer'
+                      : 'Keine passenden Einträge im Papierkorb'}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                    {recycleBinEntries.length === 0
+                      ? 'Gelöschte Einträge aus Ihrem KDBX4-Tresor erscheinen hier und können jederzeit wiederhergestellt werden.'
+                      : 'Passen Sie Ihren Suchbegriff an, um gelöschte Einträge zu finden.'}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    Keine passenden Tresoreinträge gefunden
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                    Passen Sie den Suchbegriff oder Filter an oder legen Sie einen neuen KeePassXC-Eintrag direkt in
+                    Ihrer KDBX4-Datenbank an.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingEntry(null);
+                      setEditorOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Neuen Eintrag erstellen</span>
+                  </button>
+                </>
+              )}
             </div>
           ) : (
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -892,64 +1237,179 @@ export function VaultView({
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
-                  {currentUser.effectiveCanShare && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setShareModalTarget({
-                          itemType: 'entry',
-                          sourceItemId: selectedEntry.id,
-                        })
-                      }
-                      className={`p-2 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors ${
-                        (sharesByEntryId.get(selectedEntry.id)?.length || 0) +
-                          (sharesByFolderId.get(selectedEntry.folderId)?.length || 0) >
-                        0
-                          ? 'text-blue-700 dark:text-blue-400'
-                          : 'text-slate-500 hover:text-blue-700 dark:hover:text-blue-400'
-                      }`}
-                      title="Eintrag nur-lesend teilen"
-                      aria-label="Eintrag nur-lesend teilen"
-                    >
-                      <Share2 className="w-4 h-4" />
-                    </button>
+                  {isRecycleBin ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={recycleBusy}
+                        onClick={() =>
+                          void handleRestoreEntry(
+                            selectedEntry.id,
+                            selectedEntry.title,
+                            restoreTargetFolderId
+                          )
+                        }
+                        className="p-2 text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors disabled:opacity-50"
+                        title="Eintrag wiederherstellen"
+                        aria-label="Eintrag wiederherstellen"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={recycleBusy}
+                        onClick={() => setConfirmPurgeEntryId(selectedEntry.id)}
+                        className="p-2 text-slate-500 hover:text-red-600 dark:hover:text-red-400 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-50"
+                        title="Endgültig löschen"
+                        aria-label="Endgültig löschen"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {currentUser.effectiveCanShare && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setShareModalTarget({
+                              itemType: 'entry',
+                              sourceItemId: selectedEntry.id,
+                            })
+                          }
+                          className={`p-2 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors ${
+                            (sharesByEntryId.get(selectedEntry.id)?.length || 0) +
+                              (sharesByFolderId.get(selectedEntry.folderId)?.length || 0) >
+                            0
+                              ? 'text-blue-700 dark:text-blue-400'
+                              : 'text-slate-500 hover:text-blue-700 dark:hover:text-blue-400'
+                          }`}
+                          title="Eintrag nur-lesend teilen"
+                          aria-label="Eintrag nur-lesend teilen"
+                        >
+                          <Share2 className="w-4 h-4" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleFavorite(selectedEntry)}
+                        className="p-2 text-slate-500 hover:text-amber-500 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        title={selectedEntry.isFavorite ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}
+                      >
+                        <Star
+                          className={`w-4 h-4 ${
+                            selectedEntry.isFavorite ? 'text-amber-500 fill-amber-500' : ''
+                          }`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingEntry(selectedEntry);
+                          setEditorOpen(true);
+                        }}
+                        className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-white rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        title="Bearbeiten"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={recycleBusy}
+                        onClick={() => void handleDeleteEntry(selectedEntry, false)}
+                        className="p-2 text-slate-500 hover:text-red-600 dark:hover:text-red-400 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-50"
+                        title="In den Papierkorb verschieben"
+                        aria-label="In den Papierkorb verschieben"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleFavorite(selectedEntry)}
-                    className="p-2 text-slate-500 hover:text-amber-500 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                    title={selectedEntry.isFavorite ? 'Aus Favoriten entfernen' : 'Als Favorit markieren'}
-                  >
-                    <Star
-                      className={`w-4 h-4 ${
-                        selectedEntry.isFavorite ? 'text-amber-500 fill-amber-500' : ''
-                      }`}
-                    />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingEntry(selectedEntry);
-                      setEditorOpen(true);
-                    }}
-                    className="p-2 text-slate-500 hover:text-slate-900 dark:hover:text-white rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                    title="Bearbeiten"
-                  >
-                    <Pencil className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteEntry(selectedEntry)}
-                    className="p-2 text-slate-500 hover:text-red-600 dark:hover:text-red-400 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                    title="Löschen"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
                 </div>
               </div>
 
+              {/* Recycle Bin Entry Action Bar */}
+              {isRecycleBin && (
+                <div className="p-3.5 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-md space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2 text-amber-900 dark:text-amber-200">
+                    <span className="font-semibold">Eintrag im Papierkorb</span>
+                    {selectedEntry.deletedAt && (
+                      <span className="font-mono tabular-nums text-[11px] opacity-80">
+                        {formatDateTime(selectedEntry.deletedAt)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={restoreTargetFolderId}
+                      onChange={(e) => setRestoreTargetFolderId(e.target.value)}
+                      aria-label="Zielordner für Wiederherstellung"
+                      className="flex-1 min-w-[140px] px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                    >
+                      {(vault?.folders ?? []).map((f) => (
+                        <option key={f.id} value={f.id}>
+                          Ordner: {f.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={recycleBusy}
+                      onClick={() =>
+                        void handleRestoreEntry(
+                          selectedEntry.id,
+                          selectedEntry.title,
+                          restoreTargetFolderId
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Wiederherstellen</span>
+                    </button>
+                  </div>
+                  {confirmPurgeEntryId === selectedEntry.id ? (
+                    <div className="pt-2 border-t border-amber-200/80 dark:border-amber-900/70 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-red-700 dark:text-red-300 font-medium">
+                        Unwiderruflich aus KDBX4 entfernen?
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={recycleBusy}
+                          onClick={() => void handleDeleteEntry(selectedEntry, true)}
+                          className="px-2.5 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md whitespace-nowrap disabled:opacity-50"
+                        >
+                          Endgültig löschen
+                        </button>
+                        <button
+                          type="button"
+                          disabled={recycleBusy}
+                          onClick={() => setConfirmPurgeEntryId(null)}
+                          className="px-2 py-1 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                        >
+                          Abbrechen
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="pt-1 flex justify-end">
+                      <button
+                        type="button"
+                        disabled={recycleBusy}
+                        onClick={() => setConfirmPurgeEntryId(selectedEntry.id)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-red-700 dark:text-red-400 hover:underline whitespace-nowrap disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Endgültig löschen</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Active Shares Banner for Selected Entry */}
-              {(() => {
+              {!isRecycleBin && (() => {
                 const directList = sharesByEntryId.get(selectedEntry.id) || [];
                 const folderList = sharesByFolderId.get(selectedEntry.folderId) || [];
                 if (directList.length === 0 && folderList.length === 0) return null;
@@ -1493,26 +1953,28 @@ export function VaultView({
                     <Paperclip className="w-3.5 h-3.5 text-slate-500" />
                     <span>Anhänge ({selectedVisibleAttachments.length})</span>
                   </span>
-                  <div>
-                    <input
-                      ref={quickUploadRef}
-                      type="file"
-                      className="hidden"
-                      onChange={(e) => {
-                        void handleQuickAttachmentUpload(selectedEntry, e.target.files?.[0] || null);
-                        e.target.value = '';
-                      }}
-                    />
-                    <button
-                      type="button"
-                      disabled={uploadingAttachment}
-                      onClick={() => quickUploadRef.current?.click()}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline disabled:opacity-50 whitespace-nowrap"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>{uploadingAttachment ? 'Lädt hoch…' : 'Datei anhängen'}</span>
-                    </button>
-                  </div>
+                  {!isRecycleBin && (
+                    <div>
+                      <input
+                        ref={quickUploadRef}
+                        type="file"
+                        className="hidden"
+                        onChange={(e) => {
+                          void handleQuickAttachmentUpload(selectedEntry, e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingAttachment}
+                        onClick={() => quickUploadRef.current?.click()}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{uploadingAttachment ? 'Lädt hoch…' : 'Datei anhängen'}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {selectedVisibleAttachments.length === 0 ? (
@@ -1564,15 +2026,17 @@ export function VaultView({
                               >
                                 <Download className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteAttachment(selectedEntry, att.name)}
-                                className="p-1.5 text-slate-500 hover:text-red-600 dark:hover:text-red-400 rounded"
-                                title="Anhang entfernen"
-                                aria-label={`${att.name} löschen`}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              {!isRecycleBin && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteAttachment(selectedEntry, att.name)}
+                                  className="p-1.5 text-slate-500 hover:text-red-600 dark:hover:text-red-400 rounded"
+                                  title="Anhang entfernen"
+                                  aria-label={`${att.name} löschen`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </div>
                           {isPreviewOpen && att.textPreview && (

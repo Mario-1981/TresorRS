@@ -268,7 +268,9 @@ export default function App() {
   const selectedFolderName =
     selectedFolderId === 'all'
       ? 'Alle Einträge'
-      : vault?.folders.find((f) => f.id === selectedFolderId)?.name || 'Alle Einträge';
+      : selectedFolderId === 'trash'
+        ? 'Papierkorb'
+        : vault?.folders.find((f) => f.id === selectedFolderId)?.name || 'Alle Einträge';
 
   const navItems: Array<{
     id: SectionId;
@@ -468,6 +470,36 @@ export default function App() {
                 </div>
               );
             })}
+
+            <div className="pt-1.5 mt-1.5 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveSection('vault');
+                  setSelectedFolderId('trash');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 lg:py-1.5 text-xs rounded-md transition-colors ${
+                  activeSection === 'vault' && selectedFolderId === 'trash'
+                    ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white font-medium'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <span className="flex items-center gap-2 truncate">
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Papierkorb</span>
+                </span>
+                <span
+                  className={`font-mono tabular-nums text-[11px] ${
+                    (vault.recycleBin?.itemCount ?? 0) > 0
+                      ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                      : 'text-slate-400'
+                  }`}
+                >
+                  {vault.recycleBin?.itemCount ?? 0}
+                </span>
+              </button>
+            </div>
           </div>
         )}
       </div>

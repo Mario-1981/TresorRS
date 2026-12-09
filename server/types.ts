@@ -182,6 +182,22 @@ export interface VaultEntryDto {
   isFavorite: boolean;
   createdAt: string;
   updatedAt: string;
+  deletedAt?: string;
+}
+
+export interface VaultRecycleBinFolderDto {
+  id: string;
+  name: string;
+  entryCount: number;
+  deletedAt: string;
+}
+
+export interface VaultRecycleBinDto {
+  enabled: boolean;
+  folderId: string | null;
+  entries: VaultEntryDto[];
+  folders: VaultRecycleBinFolderDto[];
+  itemCount: number;
 }
 
 export interface VaultHeaderInfo {
@@ -200,6 +216,7 @@ export interface VaultPayload {
   meta: VaultHeaderInfo;
   folders: VaultFolderDto[];
   entries: VaultEntryDto[];
+  recycleBin: VaultRecycleBinDto;
 }
 
 export interface SessionRecord {

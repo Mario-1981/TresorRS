@@ -165,6 +165,7 @@ export interface VaultEntry {
   isFavorite: boolean;
   createdAt: string;
   updatedAt: string;
+  deletedAt?: string;
 }
 
 export interface VaultEntryUpsertPayload {
@@ -219,10 +220,26 @@ export interface VaultHeaderInfo {
   folderCount: number;
 }
 
+export interface VaultRecycleBinFolder {
+  id: string;
+  name: string;
+  entryCount: number;
+  deletedAt: string;
+}
+
+export interface VaultRecycleBin {
+  enabled: boolean;
+  folderId: string | null;
+  entries: VaultEntry[];
+  folders: VaultRecycleBinFolder[];
+  itemCount: number;
+}
+
 export interface VaultPayload {
   meta: VaultHeaderInfo;
   folders: VaultFolder[];
   entries: VaultEntry[];
+  recycleBin: VaultRecycleBin;
 }
 
 export interface VaultCredentialsResponse {

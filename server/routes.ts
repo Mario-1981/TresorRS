@@ -9,6 +9,8 @@ import {
   createKdbxFolder,
   deleteKdbxEntry,
   deleteKdbxFolder,
+  deleteKdbxRecycledFolder,
+  emptyKdbxRecycleBin,
   extractExternalKdbxSummary,
   extractVaultData,
   generatePasskeyCredential,
@@ -22,6 +24,8 @@ import {
   removeKdbxAttachment,
   renameKdbxFolder,
   resolveKdbxShareSource,
+  restoreKdbxEntry,
+  restoreKdbxFolder,
   sanitizeAttachmentName,
   serializeKdbx,
   upsertKdbxEntry,
@@ -723,12 +727,16 @@ export function createApiRouter(): express.Router {
     try {
       const user = req.authUser!;
       const entryId = String(req.params.entryId || '');
+      const permanent =
+        req.query.permanent === '1' ||
+        req.query.permanent === 'true' ||
+        req.body?.permanent === true;
       const kdbxPassword = store.getUserKdbxPassword(user.id);
       const bytes = await store.readVaultBytes(user.id);
       const db = await openKdbxBuffer(bytes, kdbxPassword);
 
-      const deleted = deleteKdbxEntry(db, entryId);
-      if (!deleted) {
+      const result = deleteKdbxEntry(db, entryId, { permanent });
+      if (!result.deleted) {
         res.status(404).json({ error: 'Eintrag nicht gefunden' });
         return;
       }
@@ -736,9 +744,122 @@ export function createApiRouter(): express.Router {
       const nextBytes = await serializeKdbx(db);
       const meta = await store.writeVaultBytes(user.id, nextBytes, false);
       const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
-      res.json({ vault: payload });
+      res.json({ vault: payload, permanent: result.permanent });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Eintrag konnte nicht gelöscht werden' });
+    }
+  });
+
+  // --- KDBX4 Recycle Bin (Papierkorb) ---
+  router.post(
+    '/vault/recycle-bin/entries/:entryId/restore',
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const user = req.authUser!;
+        const entryId = String(req.params.entryId || '');
+        const targetFolderId =
+          typeof req.body?.targetFolderId === 'string' ? req.body.targetFolderId.trim() : undefined;
+        const kdbxPassword = store.getUserKdbxPassword(user.id);
+        const bytes = await store.readVaultBytes(user.id);
+        const db = await openKdbxBuffer(bytes, kdbxPassword);
+
+        const result = restoreKdbxEntry(db, entryId, targetFolderId);
+        if (!result.restored) {
+          res.status(404).json({ error: 'Eintrag im Papierkorb nicht gefunden' });
+          return;
+        }
+
+        const nextBytes = await serializeKdbx(db);
+        const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+        const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+        res.json({ vault: payload, targetFolderId: result.targetFolderId });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Eintrag konnte nicht wiederhergestellt werden',
+        });
+      }
+    }
+  );
+
+  router.post(
+    '/vault/recycle-bin/folders/:folderId/restore',
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const user = req.authUser!;
+        const folderId = String(req.params.folderId || '');
+        const kdbxPassword = store.getUserKdbxPassword(user.id);
+        const bytes = await store.readVaultBytes(user.id);
+        const db = await openKdbxBuffer(bytes, kdbxPassword);
+
+        const result = restoreKdbxFolder(db, folderId);
+        if (!result.restored) {
+          res.status(404).json({ error: 'Ordner im Papierkorb nicht gefunden' });
+          return;
+        }
+
+        const nextBytes = await serializeKdbx(db);
+        const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+        const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+        res.json({ vault: payload, folderName: result.folderName });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Ordner konnte nicht wiederhergestellt werden',
+        });
+      }
+    }
+  );
+
+  router.delete(
+    '/vault/recycle-bin/folders/:folderId',
+    requireAuth,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const user = req.authUser!;
+        const folderId = String(req.params.folderId || '');
+        const kdbxPassword = store.getUserKdbxPassword(user.id);
+        const bytes = await store.readVaultBytes(user.id);
+        const db = await openKdbxBuffer(bytes, kdbxPassword);
+
+        const deleted = deleteKdbxRecycledFolder(db, folderId);
+        if (!deleted) {
+          res.status(404).json({ error: 'Ordner im Papierkorb nicht gefunden' });
+          return;
+        }
+
+        const nextBytes = await serializeKdbx(db);
+        const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+        const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+        res.json({ vault: payload });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Ordner konnte nicht endgültig gelöscht werden',
+        });
+      }
+    }
+  );
+
+  router.delete('/vault/recycle-bin', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const user = req.authUser!;
+      const kdbxPassword = store.getUserKdbxPassword(user.id);
+      const bytes = await store.readVaultBytes(user.id);
+      const db = await openKdbxBuffer(bytes, kdbxPassword);
+
+      const result = emptyKdbxRecycleBin(db);
+      const nextBytes = await serializeKdbx(db);
+      const meta = await store.writeVaultBytes(user.id, nextBytes, false);
+      const payload = extractVaultData(db, meta.size, meta.updatedAt, meta.etag);
+      res.json({
+        vault: payload,
+        deletedEntries: result.deletedEntries,
+        deletedFolders: result.deletedFolders,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Papierkorb konnte nicht geleert werden',
+      });
     }
   });
 
