@@ -1,7 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, Eye, EyeOff, FolderSync, Lock, Save, ShieldCheck, Trash2 } from 'lucide-react';
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Eye,
+  EyeOff,
+  FolderSync,
+  Lock,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
 import { api } from '../api';
-import type { OidcClientSecretSource, PublicUser, SsoConfig, VaultPolicyConfig } from '../types';
+import type {
+  OidcClientSecretSource,
+  OidcDiscoveryTestResult,
+  PublicUser,
+  SsoConfig,
+  VaultPolicyConfig,
+} from '../types';
 import { formatDateTime } from '../utils/password';
 
 interface SsoArchitectureViewProps {
@@ -25,8 +43,9 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
   const [showSecretInput, setShowSecretInput] = useState(false);
   const [clearingSecret, setClearingSecret] = useState(false);
   const [redirectUri, setRedirectUri] = useState('');
-  const [samlAcsUrl, setSamlAcsUrl] = useState('');
   const [saving, setSaving] = useState(false);
+  const [testingDiscovery, setTestingDiscovery] = useState(false);
+  const [discoveryResult, setDiscoveryResult] = useState<OidcDiscoveryTestResult | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -47,7 +66,6 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
         setSecretDecryptable(ssoRes.oidcClientSecretDecryptable);
         setPersistenceConfigured(ssoRes.persistenceConfigured);
         setRedirectUri(ssoRes.redirectUri);
-        setSamlAcsUrl(ssoRes.samlAcsUrl);
         setPolicy(policyRes.policy);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Konfiguration konnte nicht geladen werden');
@@ -83,6 +101,7 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
       const trimmedSecret = secretInput.trim();
       const res = await api.updateSsoConfig({
         ...config,
+        protocol: 'oidc',
         ...(trimmedSecret ? { oidcClientSecret: trimmedSecret } : {}),
       });
       setConfig(res.config);
@@ -95,13 +114,33 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
       setShowSecretInput(false);
       setNotice(
         trimmedSecret
-          ? 'SSO-Konfiguration gespeichert und Client Secret mit AES-256-GCM verschlüsselt abgelegt.'
-          : 'SSO-Konfiguration gespeichert.'
+          ? 'OpenID-Connect-Konfiguration gespeichert und Client Secret mit AES-256-GCM verschlüsselt abgelegt.'
+          : 'OpenID-Connect-Konfiguration gespeichert.'
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Speichern fehlgeschlagen');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestDiscovery = async () => {
+    if (!config?.issuerUrl.trim()) {
+      setError('Bitte geben Sie zuerst eine gültige Issuer / Discovery URL ein.');
+      return;
+    }
+    setTestingDiscovery(true);
+    setError(null);
+    setNotice(null);
+    setDiscoveryResult(null);
+    try {
+      const res = await api.testOidcDiscovery(config.issuerUrl.trim());
+      setDiscoveryResult(res);
+      setNotice('OIDC-Discovery erfolgreich erreicht und validiert.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'OIDC-Discovery-Prüfung fehlgeschlagen');
+    } finally {
+      setTestingDiscovery(false);
     }
   };
 
@@ -167,7 +206,7 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
           }`}
         >
-          SSO-Anbindung (OIDC / SAML)
+          OpenID Connect (SSO)
         </button>
         <button
           type="button"
@@ -284,7 +323,7 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
         </form>
       )}
 
-      {/* SSO CONFIG */}
+      {/* OIDC SSO CONFIG */}
       {tab === 'sso' && isAdmin && config && (
         <form
           onSubmit={handleSaveSso}
@@ -295,12 +334,12 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-blue-700 dark:text-blue-400" />
                 <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                  Single Sign-On & automatische KDBX4-Provisionierung
+                  OpenID Connect (OIDC / OAuth 2.0 + PKCE S256)
                 </h2>
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                Verbinden Sie Keycloak, Authentik, Microsoft Entra ID oder Okta. Beim ersten SSO-Login wird
-                automatisch eine KDBX4-Datei samt 32-Zeichen-Passwort und WebDAV-Token angelegt.
+                Verbinden Sie Keycloak, Authentik, Authelia, Pocket ID, Microsoft Entra ID oder Okta per echtem
+                Authorization-Code-Flow mit PKCE und JWKS-Signaturprüfung.
               </p>
             </div>
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -310,37 +349,13 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
 
           <div className="grid sm:grid-cols-2 gap-4">
             <label className="block space-y-1">
-              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Protokoll</span>
-              <select
-                value={config.protocol}
-                onChange={(e) => setConfig({ ...config, protocol: e.target.value as 'oidc' | 'saml' })}
-                className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
-              >
-                <option value="oidc">OpenID Connect (OIDC / OAuth 2.0 + PKCE)</option>
-                <option value="saml">SAML 2.0 Identity Provider</option>
-              </select>
-            </label>
-
-            <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Anbieter-Bezeichnung</span>
               <input
                 type="text"
                 value={config.providerName}
                 onChange={(e) => setConfig({ ...config, providerName: e.target.value })}
+                placeholder="z. B. Keycloak SSO"
                 className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
-              />
-            </label>
-
-            <label className="block space-y-1 sm:col-span-2">
-              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Issuer / Discovery URL (HTTPS)
-              </span>
-              <input
-                type="url"
-                value={config.issuerUrl}
-                onChange={(e) => setConfig({ ...config, issuerUrl: e.target.value })}
-                placeholder="https://sso.unternehmen.de/realms/tresor"
-                className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
               />
             </label>
 
@@ -350,9 +365,101 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
                 type="text"
                 value={config.clientId}
                 onChange={(e) => setConfig({ ...config, clientId: e.target.value })}
+                placeholder="z. B. tresor-rs"
                 className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
               />
             </label>
+
+            <div className="sm:col-span-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="sso-issuer-url"
+                  className="text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Issuer / Discovery URL (HTTPS)
+                </label>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                  /.well-known/openid-configuration wird automatisch ergänzt
+                </span>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  id="sso-issuer-url"
+                  type="url"
+                  value={config.issuerUrl}
+                  onChange={(e) => {
+                    setConfig({ ...config, issuerUrl: e.target.value });
+                    setDiscoveryResult(null);
+                  }}
+                  placeholder="https://auth.ihre-domain.de/realms/tresor"
+                  className="flex-1 px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleTestDiscovery()}
+                  disabled={testingDiscovery || !config.issuerUrl.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingDiscovery ? 'animate-spin' : ''}`} />
+                  <span>{testingDiscovery ? 'Prüft…' : 'Discovery prüfen'}</span>
+                </button>
+              </div>
+            </div>
+
+            {discoveryResult && (
+              <div className="sm:col-span-2 p-4 bg-slate-50 dark:bg-slate-950 border border-emerald-200 dark:border-emerald-900 rounded-md space-y-2 text-xs">
+                <div className="flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>OIDC-Endpunkte erfolgreich ermittelt</span>
+                </div>
+                <dl className="grid sm:grid-cols-2 gap-x-4 gap-y-1.5 font-mono text-[11px]">
+                  <div className="min-w-0">
+                    <dt className="text-slate-500 dark:text-slate-400">Issuer</dt>
+                    <dd className="text-slate-900 dark:text-slate-100 truncate" title={discoveryResult.issuer}>
+                      {discoveryResult.issuer}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-slate-500 dark:text-slate-400">PKCE S256</dt>
+                    <dd className="text-slate-900 dark:text-slate-100">
+                      {discoveryResult.pkceS256Supported ? 'Unterstützt' : 'Nicht explizit gelistet'}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-slate-500 dark:text-slate-400">Authorization Endpoint</dt>
+                    <dd
+                      className="text-slate-900 dark:text-slate-100 truncate"
+                      title={discoveryResult.authorizationEndpoint}
+                    >
+                      {discoveryResult.authorizationEndpoint}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-slate-500 dark:text-slate-400">Token Endpoint</dt>
+                    <dd className="text-slate-900 dark:text-slate-100 truncate" title={discoveryResult.tokenEndpoint}>
+                      {discoveryResult.tokenEndpoint}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-slate-500 dark:text-slate-400">JWKS URI</dt>
+                    <dd className="text-slate-900 dark:text-slate-100 truncate" title={discoveryResult.jwksUri}>
+                      {discoveryResult.jwksUri}
+                    </dd>
+                  </div>
+                  {discoveryResult.userinfoEndpoint && (
+                    <div className="min-w-0">
+                      <dt className="text-slate-500 dark:text-slate-400">UserInfo Endpoint</dt>
+                      <dd
+                        className="text-slate-900 dark:text-slate-100 truncate"
+                        title={discoveryResult.userinfoEndpoint}
+                      >
+                        {discoveryResult.userinfoEndpoint}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+              </div>
+            )}
 
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">OIDC Scopes</span>
@@ -360,53 +467,58 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
                 type="text"
                 value={config.scopes}
                 onChange={(e) => setConfig({ ...config, scopes: e.target.value })}
+                placeholder="openid profile email groups"
                 className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
               />
             </label>
 
             <label className="block space-y-1">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Gruppen-Claim-Name im ID-Token
+                Gruppen-Claim (auch verschachtelt, z. B. <code className="font-mono">realm_access.roles</code>)
               </span>
               <input
                 type="text"
                 value={config.groupClaim}
                 onChange={(e) => setConfig({ ...config, groupClaim: e.target.value })}
+                placeholder="groups"
                 className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
               />
             </label>
 
-            <label className="block space-y-1">
+            <label className="block space-y-1 sm:col-span-2">
               <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Administrator-Gruppenwert
+                Administrator-Gruppenwert (optional)
               </span>
               <input
                 type="text"
                 value={config.adminGroupValue}
                 onChange={(e) => setConfig({ ...config, adminGroupValue: e.target.value })}
+                placeholder="tresor-admins"
                 className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
               />
             </label>
           </div>
 
-          {/* Read-only callback URLs & Env secret status */}
+          {/* Read-only callback URL & encrypted client secret */}
           <div className="grid sm:grid-cols-2 gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
             <div className="space-y-1">
               <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                {config.protocol === 'oidc' ? 'OIDC Redirect URI' : 'SAML ACS URL'}
+                OIDC Redirect URI (beim IdP eintragen)
               </span>
               <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md">
-                <code className="text-xs font-mono truncate">
-                  {config.protocol === 'oidc' ? redirectUri : samlAcsUrl}
-                </code>
+                <code className="text-xs font-mono truncate">{redirectUri}</code>
                 <button
                   type="button"
-                  onClick={() => void copyText('cb-url', config.protocol === 'oidc' ? redirectUri : samlAcsUrl)}
+                  onClick={() => void copyText('cb-url', redirectUri)}
                   className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white shrink-0"
+                  aria-label="OIDC Redirect URI kopieren"
                 >
                   {copiedKey === 'cb-url' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
                 </button>
               </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Tragen Sie diese exakte URL als erlaubte Redirect-URI bei Ihrem OpenID-Connect-Anbieter ein.
+              </p>
             </div>
 
             <div className="space-y-1.5">
@@ -440,7 +552,7 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
                   placeholder={
                     secretStoredInDb
                       ? '•••••••••••• (verschlüsselt hinterlegt — leer lassen zum Beibehalten)'
-                      : 'Neues Client Secret eingeben (wird AES-256-GCM verschlüsselt)'
+                      : 'Client Secret eingeben (bei Public-PKCE-Clients optional)'
                   }
                   className="w-full pr-9 pl-3 py-2 text-xs font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                 />
@@ -476,7 +588,7 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
                   <span className="text-emerald-700 dark:text-emerald-400 font-medium">Konfiguriert</span>
                 ) : (
                   <span className="text-slate-500 dark:text-slate-400">
-                    Nicht gesetzt — hier eintragen (AES-256-GCM verschlüsselt) oder per Server-Umgebungsvariable{' '}
+                    Optional für Public-PKCE-Clients; für Confidential Clients hier verschlüsselt speichern oder per{' '}
                     <code className="font-mono">OIDC_CLIENT_SECRET</code> übergeben.
                   </span>
                 )}
@@ -493,10 +605,9 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
           <div className="grid sm:grid-cols-2 gap-3 pt-2">
             {(
               [
-                ['enabled', 'Single Sign-On aktivieren'],
+                ['enabled', 'OpenID Connect (SSO) auf der Anmeldeseite aktivieren'],
                 ['autoProvisionUsers', 'Neue Benutzer & KDBX4 beim ersten SSO-Login automatisch anlegen'],
                 ['allowLocalFallback', 'Lokale Passwort-Anmeldung als Fallback erlauben'],
-                ['demoIdpEnabled', 'Integrierten OIDC Test-IdP auf der Anmeldeseite aktivieren'],
               ] as const
             ).map(([field, label]) => (
               <label key={field} className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">

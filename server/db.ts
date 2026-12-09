@@ -285,7 +285,7 @@ function hydrateUsers(userRows: RawUserRow[], memberships: RawMembershipRow[]): 
     email: r.email,
     displayName: r.display_name,
     role: (r.role === 'admin' ? 'admin' : 'member') as UserRole,
-    authSource: (r.auth_source === 'oidc' ? 'oidc' : r.auth_source === 'saml' ? 'saml' : 'local') as AuthSource,
+    authSource: (r.auth_source === 'oidc' || r.auth_source === 'saml' ? 'oidc' : 'local') as AuthSource,
     ssoSubject: r.sso_subject ?? undefined,
     active: Boolean(r.active),
     canShare: Boolean(r.can_share) || r.role === 'admin',

@@ -60,6 +60,8 @@ export default function App() {
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [passwordPolicyWarning, setPasswordPolicyWarning] = useState(false);
   const [folderModal, setFolderModal] = useState<{ mode: 'edit' | 'delete'; folder: VaultFolder } | null>(null);
+  const [ssoAuthError, setSsoAuthError] = useState<string | null>(null);
+  const [exchangingSso, setExchangingSso] = useState(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -85,6 +87,47 @@ export default function App() {
 
   useEffect(() => {
     void loadStatus();
+  }, [loadStatus]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ssoCode = params.get('sso_code');
+    const ssoError = params.get('sso_error');
+    if (!ssoCode && !ssoError) return;
+
+    // Immediately scrub OIDC callback params from URL history
+    window.history.replaceState({}, '', window.location.pathname);
+
+    if (ssoError) {
+      setSsoAuthError(ssoError);
+      return;
+    }
+
+    if (ssoCode) {
+      setExchangingSso(true);
+      setSsoAuthError(null);
+      api
+        .exchangeOidcCode(ssoCode)
+        .then((res) => {
+          setAuthToken(res.token);
+          setCurrentUser(res.user);
+          setActiveSection('vault');
+          setSelectedFolderId('all');
+          setPasswordPolicyWarning(false);
+          setBannerNotice(
+            res.provisioned
+              ? 'Neues SSO-Konto automatisch angelegt — persönliche KDBX4-Datei und automatisches Passwort wurden generiert.'
+              : 'Erfolgreich per OpenID Connect angemeldet.'
+          );
+          void loadStatus();
+        })
+        .catch((err) => {
+          setSsoAuthError(err instanceof Error ? err.message : 'OIDC-Anmeldung fehlgeschlagen');
+        })
+        .finally(() => {
+          setExchangingSso(false);
+        });
+    }
   }, [loadStatus]);
 
   const loadVault = useCallback(async () => {
@@ -189,10 +232,12 @@ export default function App() {
     );
   }
 
-  if (!authStatus) {
+  if (!authStatus || exchangingSso) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
-        <span className="text-xs text-slate-500 dark:text-slate-400">TresorRS wird initialisiert…</span>
+        <span className="text-xs text-slate-500 dark:text-slate-400">
+          {exchangingSso ? 'OpenID-Connect-Anmeldung wird abgeschlossen…' : 'TresorRS wird initialisiert…'}
+        </span>
       </div>
     );
   }
@@ -202,6 +247,8 @@ export default function App() {
       <AuthView
         status={authStatus}
         darkMode={darkMode}
+        initialError={ssoAuthError}
+        onClearInitialError={() => setSsoAuthError(null)}
         onToggleDark={() => setDarkMode((d) => !d)}
         onAuthenticated={handleAuthenticated}
       />

@@ -49,7 +49,7 @@ export function UsersGroupsView({
   const [uDisplayName, setUDisplayName] = useState('');
   const [uEmail, setUEmail] = useState('');
   const [uRole, setURole] = useState<'member' | 'admin'>('member');
-  const [uAuthSource, setUAuthSource] = useState<'local' | 'oidc' | 'saml'>('local');
+  const [uAuthSource, setUAuthSource] = useState<'local' | 'oidc'>('local');
   const [uPassword, setUPassword] = useState('');
   const [uCanShare, setUCanShare] = useState(false);
   const [uGroupIds, setUGroupIds] = useState<string[]>([]);
@@ -396,11 +396,7 @@ export function UsersGroupsView({
                       </button>
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap text-slate-600 dark:text-slate-300">
-                      {user.authSource === 'local'
-                        ? 'Lokal'
-                        : user.authSource === 'oidc'
-                          ? 'OIDC SSO'
-                          : 'SAML 2.0'}
+                      {user.authSource === 'local' ? 'Lokal' : 'OIDC SSO'}
                     </td>
                     <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
                       {userGroupNames.length > 0 ? userGroupNames.join(', ') : '—'}
@@ -714,12 +710,11 @@ export function UsersGroupsView({
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Anmeldequelle</span>
                   <select
                     value={uAuthSource}
-                    onChange={(e) => setUAuthSource(e.target.value as 'local' | 'oidc' | 'saml')}
+                    onChange={(e) => setUAuthSource(e.target.value as 'local' | 'oidc')}
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
                   >
                     <option value="local">Lokales Passwort</option>
-                    <option value="oidc">OIDC Single Sign-On</option>
-                    <option value="saml">SAML 2.0 SSO</option>
+                    <option value="oidc">OpenID Connect (SSO)</option>
                   </select>
                 </label>
               </div>

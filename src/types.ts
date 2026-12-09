@@ -1,5 +1,5 @@
 export type UserRole = 'admin' | 'member';
-export type AuthSource = 'local' | 'oidc' | 'saml';
+export type AuthSource = 'local' | 'oidc';
 
 export interface PublicUser {
   id: string;
@@ -32,9 +32,9 @@ export interface PublicGroup {
 
 export interface SsoPublicInfo {
   enabled: boolean;
-  protocol: 'oidc' | 'saml';
+  configured: boolean;
+  protocol: 'oidc';
   providerName: string;
-  demoIdpEnabled: boolean;
   allowLocalFallback: boolean;
 }
 
@@ -48,7 +48,7 @@ export type OidcClientSecretSource = 'env' | 'database' | 'none';
 
 export interface SsoConfig {
   enabled: boolean;
-  protocol: 'oidc' | 'saml';
+  protocol: 'oidc';
   providerName: string;
   issuerUrl: string;
   clientId: string;
@@ -57,7 +57,6 @@ export interface SsoConfig {
   adminGroupValue: string;
   autoProvisionUsers: boolean;
   allowLocalFallback: boolean;
-  demoIdpEnabled: boolean;
   updatedAt: string;
 }
 
@@ -65,6 +64,18 @@ export type SsoConfigUpdatePayload = Partial<SsoConfig> & {
   oidcClientSecret?: string;
   clearOidcClientSecret?: boolean;
 };
+
+export interface OidcDiscoveryTestResult {
+  ok: boolean;
+  issuer: string;
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  userinfoEndpoint: string | null;
+  jwksUri: string;
+  pkceS256Supported: boolean;
+  authMethods: string[];
+  signingAlgs: string[];
+}
 
 export interface VaultFolder {
   id: string;
@@ -240,11 +251,6 @@ export interface WebDavSelfTestResponse {
   basicAuthVerified: boolean;
   durationMs: number;
   checkedAt: string;
-}
-
-export interface RustSourceFile {
-  path: string;
-  content: string;
 }
 
 export interface VaultPolicyConfig {

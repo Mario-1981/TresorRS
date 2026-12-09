@@ -46,7 +46,7 @@ const STEPS = [
   { id: 1, title: 'Administrator-Konto', subtitle: 'Zugang & Master-Rolle', icon: UserCheck },
   { id: 2, title: 'KDBX4 & WebDAV', subtitle: 'Verschlüsselung & Sync', icon: FolderSync },
   { id: 3, title: 'Gruppen & Daten', subtitle: 'Teams & Erstbefüllung', icon: Users },
-  { id: 4, title: 'Single Sign-On', subtitle: 'OIDC / SAML Anbieter', icon: ShieldCheck },
+  { id: 4, title: 'Single Sign-On', subtitle: 'OpenID Connect', icon: ShieldCheck },
   { id: 5, title: 'Zusammenfassung', subtitle: 'Prüfen & Einrichten', icon: CheckCircle2 },
 ] as const;
 
@@ -55,15 +55,23 @@ const SSO_PRESETS = [
     id: 'keycloak',
     label: 'Keycloak',
     providerName: 'Keycloak SSO',
-    issuerUrl: 'https://sso.unternehmen.example/realms/tresor',
+    issuerPlaceholder: 'https://auth.ihre-domain.de/realms/tresor',
     groupClaim: 'groups',
     scopes: 'openid profile email groups',
   },
   {
     id: 'authentik',
     label: 'Authentik',
-    providerName: 'Authentik Enterprise',
-    issuerUrl: 'https://auth.unternehmen.example/application/o/tresor-rs/',
+    providerName: 'Authentik SSO',
+    issuerPlaceholder: 'https://auth.ihre-domain.de/application/o/tresor-rs/',
+    groupClaim: 'groups',
+    scopes: 'openid profile email groups',
+  },
+  {
+    id: 'authelia',
+    label: 'Authelia / Pocket ID',
+    providerName: 'OpenID Connect SSO',
+    issuerPlaceholder: 'https://auth.ihre-domain.de',
     groupClaim: 'groups',
     scopes: 'openid profile email groups',
   },
@@ -71,15 +79,15 @@ const SSO_PRESETS = [
     id: 'entra',
     label: 'Microsoft Entra ID',
     providerName: 'Microsoft Entra ID',
-    issuerUrl: 'https://login.microsoftonline.com/<tenant-id>/v2.0',
+    issuerPlaceholder: 'https://login.microsoftonline.com/<tenant-id>/v2.0',
     groupClaim: 'groups',
     scopes: 'openid profile email',
   },
   {
     id: 'okta',
     label: 'Okta',
-    providerName: 'Okta Workforce',
-    issuerUrl: 'https://unternehmen.okta.com/oauth2/default',
+    providerName: 'Okta SSO',
+    issuerPlaceholder: 'https://<ihre-org>.okta.com/oauth2/default',
     groupClaim: 'groups',
     scopes: 'openid profile email groups',
   },
@@ -127,24 +135,23 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
 
   // Step 3: Initial Groups & Seed Data
   const [groups, setGroups] = useState<InitialGroupInput[]>(DEFAULT_GROUPS);
-  const [seedDemoData, setSeedDemoData] = useState(true);
+  const [seedDemoData, setSeedDemoData] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupDesc, setNewGroupDesc] = useState('');
   const [newGroupClaim, setNewGroupClaim] = useState('');
 
-  // Step 4: SSO
-  const [ssoEnabled, setSsoEnabled] = useState(true);
-  const [ssoProtocol, setSsoProtocol] = useState<'oidc' | 'saml'>('oidc');
-  const [ssoProviderName, setSsoProviderName] = useState('Keycloak / Authentik SSO');
-  const [ssoIssuerUrl, setSsoIssuerUrl] = useState('https://sso.unternehmen.example/realms/tresor');
-  const [ssoClientId, setSsoClientId] = useState('tresor-rs-web');
+  // Step 4: SSO (OpenID Connect)
+  const [ssoEnabled, setSsoEnabled] = useState(false);
+  const [ssoProviderName, setSsoProviderName] = useState('OpenID Connect SSO');
+  const [ssoIssuerUrl, setSsoIssuerUrl] = useState('');
+  const [ssoIssuerPlaceholder, setSsoIssuerPlaceholder] = useState('https://auth.ihre-domain.de/realms/tresor');
+  const [ssoClientId, setSsoClientId] = useState('');
   const [ssoClientSecret, setSsoClientSecret] = useState('');
   const [ssoScopes, setSsoScopes] = useState('openid profile email groups');
   const [ssoGroupClaim, setSsoGroupClaim] = useState('groups');
   const [ssoAdminGroup, setSsoAdminGroup] = useState('tresor-admins');
   const [ssoAutoProvision, setSsoAutoProvision] = useState(true);
   const [ssoAllowLocal, setSsoAllowLocal] = useState(true);
-  const [ssoDemoIdp, setSsoDemoIdp] = useState(true);
 
   // Completion state (after bootstrap succeeds)
   const [result, setResult] = useState<BootstrapResponse | null>(null);
@@ -182,8 +189,11 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
       if (!ssoProviderName.trim()) {
         return 'Bitte geben Sie eine Anbieter-Bezeichnung für SSO an.';
       }
-      if (ssoIssuerUrl.trim() && !ssoIssuerUrl.trim().startsWith('https://')) {
-        return 'Die SSO Issuer-URL muss mit https:// beginnen.';
+      if (!ssoIssuerUrl.trim() || !ssoIssuerUrl.trim().startsWith('https://')) {
+        return 'Bitte geben Sie eine gültige OIDC Issuer-URL (https://...) ein.';
+      }
+      if (!ssoClientId.trim()) {
+        return 'Bitte geben Sie die OIDC Client ID ein.';
       }
     }
     return null;
@@ -269,7 +279,7 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
         initialGroups: groups,
         ssoConfig: {
           enabled: ssoEnabled,
-          protocol: ssoProtocol,
+          protocol: 'oidc',
           providerName: ssoProviderName.trim(),
           issuerUrl: ssoIssuerUrl.trim(),
           clientId: ssoClientId.trim(),
@@ -279,7 +289,6 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
           adminGroupValue: ssoAdminGroup.trim(),
           autoProvisionUsers: ssoAutoProvision,
           allowLocalFallback: ssoAllowLocal,
-          demoIdpEnabled: ssoDemoIdp,
         },
       });
       setAuthToken(res.token);
@@ -938,10 +947,11 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                     <div className="flex flex-wrap items-start justify-between gap-4">
                       <div className="space-y-1">
                         <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                          04. Single Sign-On (OIDC / SAML 2.0)
+                          04. Single Sign-On (OpenID Connect)
                         </h2>
                         <p className="text-xs text-slate-600 dark:text-slate-400">
-                          Optional direkt einrichten oder später in den Einstellungen konfigurieren.
+                          Optional direkt mit Ihrem OIDC-Anbieter verbinden oder später unter{' '}
+                          <em>SSO &amp; Richtlinien</em> einrichten.
                         </p>
                       </div>
                       <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
@@ -951,23 +961,22 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                           onChange={(e) => setSsoEnabled(e.target.checked)}
                           className="rounded border-slate-300 dark:border-slate-600 text-blue-700"
                         />
-                        <span>SSO aktivieren</span>
+                        <span>OpenID Connect aktivieren</span>
                       </label>
                     </div>
 
                     {ssoEnabled ? (
                       <div className="space-y-4">
                         <div className="space-y-1.5">
-                          <span className="text-xs text-slate-600 dark:text-slate-400">Schnellvorlage wählen</span>
+                          <span className="text-xs text-slate-600 dark:text-slate-400">Anbieter-Vorlage wählen</span>
                           <div className="flex flex-wrap gap-2">
                             {SSO_PRESETS.map((preset) => (
                               <button
                                 key={preset.id}
                                 type="button"
                                 onClick={() => {
-                                  setSsoProtocol('oidc');
                                   setSsoProviderName(preset.providerName);
-                                  setSsoIssuerUrl(preset.issuerUrl);
+                                  setSsoIssuerPlaceholder(preset.issuerPlaceholder);
                                   setSsoGroupClaim(preset.groupClaim);
                                   setSsoScopes(preset.scopes);
                                 }}
@@ -981,17 +990,6 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
 
                         <div className="grid sm:grid-cols-2 gap-4">
                           <label className="block space-y-1">
-                            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Protokoll</span>
-                            <select
-                              value={ssoProtocol}
-                              onChange={(e) => setSsoProtocol(e.target.value as 'oidc' | 'saml')}
-                              className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
-                            >
-                              <option value="oidc">OpenID Connect (OIDC + PKCE)</option>
-                              <option value="saml">SAML 2.0</option>
-                            </select>
-                          </label>
-                          <label className="block space-y-1">
                             <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
                               Anbietername
                             </span>
@@ -999,7 +997,18 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                               type="text"
                               value={ssoProviderName}
                               onChange={(e) => setSsoProviderName(e.target.value)}
+                              placeholder="z. B. Keycloak SSO"
                               className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                            />
+                          </label>
+                          <label className="block space-y-1">
+                            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Client ID</span>
+                            <input
+                              type="text"
+                              value={ssoClientId}
+                              onChange={(e) => setSsoClientId(e.target.value)}
+                              placeholder="z. B. tresor-rs"
+                              className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
                             />
                           </label>
                         </div>
@@ -1012,17 +1021,18 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                             type="url"
                             value={ssoIssuerUrl}
                             onChange={(e) => setSsoIssuerUrl(e.target.value)}
+                            placeholder={ssoIssuerPlaceholder}
                             className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
                           />
                         </label>
 
                         <div className="grid sm:grid-cols-3 gap-4">
                           <label className="block space-y-1">
-                            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Client ID</span>
+                            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">OIDC Scopes</span>
                             <input
                               type="text"
-                              value={ssoClientId}
-                              onChange={(e) => setSsoClientId(e.target.value)}
+                              value={ssoScopes}
+                              onChange={(e) => setSsoScopes(e.target.value)}
                               className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
                             />
                           </label>
@@ -1050,22 +1060,20 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                           </label>
                         </div>
 
-                        {ssoProtocol === 'oidc' && (
-                          <label className="block space-y-1">
-                            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                              OIDC Client Secret (optional, wird AES-256-GCM verschlüsselt gespeichert)
-                            </span>
-                            <input
-                              type="password"
-                              value={ssoClientSecret}
-                              onChange={(e) => setSsoClientSecret(e.target.value)}
-                              autoComplete="new-password"
-                              maxLength={1024}
-                              placeholder="Optionales Client Secret Ihres Identity Providers"
-                              className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
-                            />
-                          </label>
-                        )}
+                        <label className="block space-y-1">
+                          <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                            OIDC Client Secret (optional, wird AES-256-GCM verschlüsselt gespeichert)
+                          </span>
+                          <input
+                            type="password"
+                            value={ssoClientSecret}
+                            onChange={(e) => setSsoClientSecret(e.target.value)}
+                            autoComplete="new-password"
+                            maxLength={1024}
+                            placeholder="Optionales Client Secret Ihres Identity Providers"
+                            className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                          />
+                        </label>
 
                         <div className="space-y-2 pt-2">
                           <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
@@ -1088,21 +1096,12 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                             />
                             <span>Lokale Anmeldung als Admin-Notfallzugang aktiviert lassen</span>
                           </label>
-                          <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={ssoDemoIdp}
-                              onChange={(e) => setSsoDemoIdp(e.target.checked)}
-                              className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-700"
-                            />
-                            <span>Integrierten OIDC Test-IdP zum sofortigen Ausprobieren auf der Anmeldeseite aktivieren</span>
-                          </label>
                         </div>
                       </div>
                     ) : (
                       <div className="p-4 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md text-xs text-slate-600 dark:text-slate-400">
-                        Single Sign-On ist deaktiviert. Benutzer melden sich zunächst lokal an — SSO lässt sich
-                        jederzeit im Admin-Bereich unter <em>SSO &amp; Richtlinien</em> aktivieren.
+                        OpenID Connect ist deaktiviert. Benutzer melden sich lokal an — SSO lässt sich jederzeit im
+                        Admin-Bereich unter <em>SSO &amp; Richtlinien</em> einrichten.
                       </div>
                     )}
                   </div>
@@ -1184,7 +1183,7 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
                           <div className="font-semibold text-slate-900 dark:text-white">Single Sign-On</div>
                           <div className="text-slate-600 dark:text-slate-400">
                             {ssoEnabled
-                              ? `${ssoProviderName} (${ssoProtocol.toUpperCase()}) · ${ssoAutoProvision ? 'Auto-Provisionierung aktiv' : 'Manuelle Benutzeranlage'}`
+                              ? `${ssoProviderName} (OIDC) · ${ssoAutoProvision ? 'Auto-Provisionierung aktiv' : 'Manuelle Benutzeranlage'}`
                               : 'Deaktiviert (lokale Anmeldung)'}
                           </div>
                         </div>

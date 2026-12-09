@@ -12,13 +12,13 @@ import type {
   InitialGroupInput,
   MariaDbConfigInput,
   OidcClientSecretSource,
+  OidcDiscoveryTestResult,
   OutgoingShare,
   PublicGroup,
   PublicUser,
   RevokeShareEntryRotationPayload,
   RevokeSharePlan,
   RevokeShareResult,
-  RustSourceFile,
   ShareDirectory,
   ShareFieldOptions,
   ShareImportResponse,
@@ -101,15 +101,19 @@ export const api = {
       body: JSON.stringify({ currentPassword, newPassword }),
     }),
 
-  simulateSsoLogin: (payload: {
-    email: string;
-    displayName: string;
-    preferredUsername?: string;
-    groups: string[];
-  }) =>
-    apiRequest<{ token: string; user: PublicUser; provisioned: boolean }>('/api/sso/simulate', {
+  startOidcLogin: () =>
+    apiRequest<{ authorizationUrl: string; issuer: string }>('/api/sso/oidc/start'),
+
+  exchangeOidcCode: (code: string) =>
+    apiRequest<{ token: string; user: PublicUser; provisioned: boolean }>('/api/sso/oidc/exchange', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ code }),
+    }),
+
+  testOidcDiscovery: (issuerUrl: string) =>
+    apiRequest<OidcDiscoveryTestResult>('/api/sso/test-discovery', {
+      method: 'POST',
+      body: JSON.stringify({ issuerUrl }),
     }),
 
   logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
@@ -292,7 +296,7 @@ export const api = {
     email: string;
     displayName: string;
     role: 'admin' | 'member';
-    authSource: 'local' | 'oidc' | 'saml';
+    authSource: 'local' | 'oidc';
     password?: string;
     canShare?: boolean;
     groupIds: string[];
@@ -456,7 +460,6 @@ export const api = {
       oidcClientSecretDecryptable: boolean;
       persistenceConfigured: boolean;
       redirectUri: string;
-      samlAcsUrl: string;
     }>('/api/sso/config'),
 
   updateSsoConfig: (patch: SsoConfigUpdatePayload) =>
@@ -471,8 +474,6 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
-
-  getRustFiles: () => apiRequest<{ files: RustSourceFile[] }>('/api/system/rust-files'),
 
   getPolicy: () => apiRequest<{ policy: VaultPolicyConfig }>('/api/system/policy'),
 

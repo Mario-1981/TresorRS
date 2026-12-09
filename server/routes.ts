@@ -1,6 +1,4 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { hasPersistentEncryptionKey } from './crypto.ts';
 import {
   addKdbxAttachment,
@@ -39,6 +37,14 @@ import {
   MAX_IMPORT_TEXT_BYTES,
   parseTextImportFile,
 } from './importer.ts';
+import {
+  completeOidcCallback,
+  consumeSsoExchangeCode,
+  createSsoExchangeCode,
+  discoverOidcProvider,
+  isSafeOidcUrl,
+  startOidcAuthorization,
+} from './oidc.ts';
 import { evaluateLoginPasswordPolicy } from './passwordPolicy.ts';
 import { store } from './store.ts';
 import {
@@ -109,27 +115,75 @@ function getPublicBaseUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
-function isSafeHttpsUrl(raw: string): boolean {
-  if (!raw.trim()) return true;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
-    ) {
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeJsonForInlineScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function renderOidcCallbackHtml(params: { ok: true; exchangeCode: string } | { ok: false; error: string }): string {
+  const payload = params.ok
+    ? { type: 'TRESOR_OIDC_SUCCESS', code: params.exchangeCode }
+    : { type: 'TRESOR_OIDC_ERROR', error: params.error };
+  const fallbackHref = params.ok
+    ? `/?sso_code=${encodeURIComponent(params.exchangeCode)}`
+    : `/?sso_error=${encodeURIComponent(params.error)}`;
+  const heading = params.ok ? 'Anmeldung erfolgreich' : 'SSO-Anmeldung fehlgeschlagen';
+  const bodyText = params.ok
+    ? 'Sie werden automatisch zu TresorRS weitergeleitet…'
+    : params.error;
+
+  return `<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TresorRS — ${escapeHtml(heading)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+    .card { max-width: 420px; width: 100%; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 24px; }
+    h1 { font-size: 16px; margin: 0 0 8px 0; }
+    p { font-size: 13px; color: #475569; line-height: 1.5; margin: 0 0 16px 0; word-break: break-word; }
+    a { display: inline-block; font-size: 13px; font-weight: 600; color: #1d4ed8; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${escapeHtml(heading)}</h1>
+    <p>${escapeHtml(bodyText)}</p>
+    <a href="${escapeHtml(fallbackHref)}">Weiter zu TresorRS</a>
+  </div>
+  <script>
+    (function () {
+      var msg = ${safeJsonForInlineScript(payload)};
+      var fallbackUrl = ${safeJsonForInlineScript(fallbackHref)};
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(msg, window.location.origin);
+          window.close();
+          return;
+        }
+      } catch (e) {
+        // Fallback to full-page redirect below
+      }
+      window.location.replace(fallbackUrl);
+    })();
+  </script>
+</body>
+</html>`;
 }
 
 function sanitizeEntryUrl(raw: string): string {
@@ -235,18 +289,6 @@ function parseNewAttachmentsInput(raw: unknown): AttachmentUploadInput[] {
   return list;
 }
 
-const RUST_BACKEND_DIR = path.resolve(process.cwd(), 'rust-backend');
-const ALLOWED_RUST_FILES = [
-  'Cargo.toml',
-  'Dockerfile',
-  'src/main.rs',
-  'src/db.rs',
-  'src/kdbx.rs',
-  'src/webdav.rs',
-  'src/sso.rs',
-  'src/auth.rs',
-];
-
 export function createApiRouter(): express.Router {
   const router = express.Router();
 
@@ -258,15 +300,16 @@ export function createApiRouter(): express.Router {
   // --- Auth & Bootstrap ---
   router.get('/auth/status', (_req: Request, res: Response) => {
     const sso = store.getSsoConfig();
+    const ssoConfigured = Boolean(sso.issuerUrl.trim() && sso.clientId.trim());
     res.json({
       needsBootstrap: store.needsBootstrap(),
       persistenceConfigured: hasPersistentEncryptionKey(),
       sso: {
-        enabled: sso.enabled,
-        protocol: sso.protocol,
-        providerName: sso.providerName,
-        demoIdpEnabled: sso.demoIdpEnabled,
-        allowLocalFallback: sso.allowLocalFallback,
+        enabled: sso.enabled && ssoConfigured,
+        configured: ssoConfigured,
+        protocol: 'oidc',
+        providerName: sso.providerName || 'OpenID Connect SSO',
+        allowLocalFallback: sso.enabled && ssoConfigured ? sso.allowLocalFallback : true,
       },
     });
   });
@@ -280,8 +323,8 @@ export function createApiRouter(): express.Router {
       const { username, email, displayName, password, seedDemoData, vaultPolicy, initialGroups, ssoConfig } =
         req.body ?? {};
 
-      if (ssoConfig?.issuerUrl && !isSafeHttpsUrl(String(ssoConfig.issuerUrl))) {
-        res.status(400).json({ error: 'SSO Issuer-URL muss eine gültige öffentliche HTTPS-Adresse sein' });
+      if (ssoConfig?.issuerUrl && !isSafeOidcUrl(String(ssoConfig.issuerUrl), true)) {
+        res.status(400).json({ error: 'SSO Issuer-URL muss eine gültige HTTPS-Adresse sein' });
         return;
       }
 
@@ -290,7 +333,7 @@ export function createApiRouter(): express.Router {
         email: String(email || 'admin@tresor.local'),
         displayName: String(displayName || 'Administrator'),
         password: String(password || ''),
-        seedDemoData: seedDemoData !== false,
+        seedDemoData: seedDemoData === true,
         vaultPolicy: vaultPolicy && typeof vaultPolicy === 'object' ? vaultPolicy : undefined,
         initialGroups: Array.isArray(initialGroups) ? initialGroups : undefined,
         ssoConfig: ssoConfig && typeof ssoConfig === 'object' ? ssoConfig : undefined,
@@ -375,43 +418,154 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  // --- SSO Simulation / Enterprise OIDC Login ---
-  router.post('/sso/simulate', async (req: Request, res: Response) => {
+  // --- OpenID Connect (OIDC / OAuth 2.0 + PKCE S256 + JWKS) ---
+  router.get('/sso/oidc/start', async (req: Request, res: Response) => {
     try {
       if (store.needsBootstrap()) {
         res.status(409).json({ error: 'Bitte zuerst das Administrator-Konto einrichten' });
         return;
       }
-      const sso = store.getSsoConfig();
-      if (!sso.enabled || !sso.demoIdpEnabled) {
-        res.status(403).json({ error: 'Integrierter SSO-Test-IdP ist deaktiviert' });
-        return;
-      }
-      const { email, displayName, preferredUsername, groups } = req.body ?? {};
-      const cleanEmail = String(email || '').trim().toLowerCase();
-      if (!cleanEmail || !cleanEmail.includes('@')) {
-        res.status(400).json({ error: 'Gültige SSO-E-Mail-Adresse erforderlich' });
-        return;
-      }
-      const cleanGroups = Array.isArray(groups)
-        ? groups.map((g) => String(g).trim()).filter(Boolean)
-        : [];
-      const subject = `oidc-demo:${cleanEmail}`;
-      const { user, provisioned } = await store.authenticateOrProvisionSsoUser({
-        subject,
-        email: cleanEmail,
-        displayName: String(displayName || cleanEmail.split('@')[0]),
-        preferredUsername: preferredUsername ? String(preferredUsername) : undefined,
-        groups: cleanGroups,
-      });
-      const session = store.createSession(user.id, 'sso');
+      const baseUrl = getPublicBaseUrl(req);
+      const redirectUri = `${baseUrl}/api/sso/oidc/callback`;
+      const started = await startOidcAuthorization(store.getSsoConfig(), redirectUri);
+      res.setHeader('Cache-Control', 'no-store');
       res.json({
-        token: session.token,
-        user: store.toPublicUser(user),
-        provisioned,
+        authorizationUrl: started.authorizationUrl,
+        issuer: started.issuer,
       });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'SSO-Anmeldung fehlgeschlagen' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'OIDC-Anmeldung konnte nicht gestartet werden' });
+    }
+  });
+
+  router.get('/sso/oidc/login', async (req: Request, res: Response) => {
+    try {
+      if (store.needsBootstrap()) {
+        res.redirect(302, '/?sso_error=' + encodeURIComponent('Bitte zuerst das Administrator-Konto einrichten'));
+        return;
+      }
+      const baseUrl = getPublicBaseUrl(req);
+      const redirectUri = `${baseUrl}/api/sso/oidc/callback`;
+      const started = await startOidcAuthorization(store.getSsoConfig(), redirectUri);
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, started.authorizationUrl);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'OIDC-Anmeldung konnte nicht gestartet werden';
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, `/?sso_error=${encodeURIComponent(msg)}`);
+    }
+  });
+
+  router.get(['/sso/oidc/callback', '/sso/oidc/callback/'], async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    try {
+      if (store.needsBootstrap()) {
+        res.status(409).send(renderOidcCallbackHtml({ ok: false, error: 'TresorRS ist noch nicht eingerichtet.' }));
+        return;
+      }
+
+      const providerError = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+      if (providerError) {
+        const desc = typeof req.query.error_description === 'string' ? req.query.error_description.trim() : '';
+        const msg = desc ? `${providerError}: ${desc}` : providerError;
+        res.status(400).send(renderOidcCallbackHtml({ ok: false, error: `SSO-Anbieter meldete Fehler (${msg})` }));
+        return;
+      }
+
+      const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+      const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+      if (!code || !state) {
+        res
+          .status(400)
+          .send(renderOidcCallbackHtml({ ok: false, error: 'Fehlende OIDC-Antwortparameter (code oder state).' }));
+        return;
+      }
+
+      const sso = store.getSsoConfig();
+      if (!sso.enabled) {
+        res.status(403).send(renderOidcCallbackHtml({ ok: false, error: 'Single Sign-On ist deaktiviert.' }));
+        return;
+      }
+
+      const identity = await completeOidcCallback({
+        code,
+        state,
+        config: sso,
+        clientSecret: store.getEffectiveOidcClientSecret(),
+      });
+
+      const { user, provisioned } = await store.authenticateOrProvisionSsoUser({
+        subject: identity.subject,
+        email: identity.email,
+        displayName: identity.displayName,
+        preferredUsername: identity.preferredUsername,
+        groups: identity.groups,
+      });
+
+      const session = store.createSession(user.id, 'sso');
+      const exchangeCode = createSsoExchangeCode(session.token, user.id, provisioned);
+
+      res.status(200).send(renderOidcCallbackHtml({ ok: true, exchangeCode }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SSO-Anmeldung fehlgeschlagen';
+      res.status(400).send(renderOidcCallbackHtml({ ok: false, error: msg }));
+    }
+  });
+
+  router.post('/sso/oidc/exchange', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    if (!code) {
+      res.status(400).json({ error: 'Austausch-Code fehlt' });
+      return;
+    }
+    const consumed = consumeSsoExchangeCode(code);
+    if (!consumed) {
+      res.status(401).json({ error: 'SSO-Anmeldecode ist ungültig oder abgelaufen. Bitte erneut anmelden.' });
+      return;
+    }
+    const found = store.getSession(consumed.token);
+    if (!found) {
+      res.status(401).json({ error: 'SSO-Sitzung abgelaufen' });
+      return;
+    }
+    res.json({
+      token: consumed.token,
+      user: store.toPublicUser(found.user),
+      provisioned: consumed.provisioned,
+    });
+  });
+
+  router.post('/sso/test-discovery', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
+    try {
+      const requestedIssuer =
+        typeof req.body?.issuerUrl === 'string' && req.body.issuerUrl.trim()
+          ? req.body.issuerUrl.trim()
+          : store.getSsoConfig().issuerUrl;
+      if (!requestedIssuer) {
+        res.status(400).json({ error: 'Bitte geben Sie zuerst eine Issuer / Discovery URL ein' });
+        return;
+      }
+      const doc = await discoverOidcProvider(requestedIssuer, { bypassCache: true });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        issuer: doc.issuer,
+        authorizationEndpoint: doc.authorization_endpoint,
+        tokenEndpoint: doc.token_endpoint,
+        userinfoEndpoint: doc.userinfo_endpoint || null,
+        jwksUri: doc.jwks_uri,
+        pkceS256Supported: !doc.code_challenge_methods_supported || doc.code_challenge_methods_supported.includes('S256'),
+        authMethods: doc.token_endpoint_auth_methods_supported || [],
+        signingAlgs: doc.id_token_signing_alg_values_supported || [],
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'OIDC-Discovery-Prüfung fehlgeschlagen',
+      });
     }
   });
 
@@ -427,20 +581,19 @@ export function createApiRouter(): express.Router {
       oidcClientSecretDecryptable: secretStatus.decryptable,
       persistenceConfigured: hasPersistentEncryptionKey(),
       redirectUri: `${baseUrl}/api/sso/oidc/callback`,
-      samlAcsUrl: `${baseUrl}/api/sso/saml/acs`,
     });
   });
 
   router.put('/sso/config', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
     try {
       const body = req.body ?? {};
-      if (body.issuerUrl && !isSafeHttpsUrl(String(body.issuerUrl))) {
-        res.status(400).json({ error: 'Issuer-URL muss eine gültige öffentliche HTTPS-Adresse sein' });
+      if (body.issuerUrl && !isSafeOidcUrl(String(body.issuerUrl), true)) {
+        res.status(400).json({ error: 'Issuer-URL muss eine gültige HTTPS-Adresse sein' });
         return;
       }
       const updated = await store.updateSsoConfig({
         enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
-        protocol: body.protocol === 'saml' ? 'saml' : body.protocol === 'oidc' ? 'oidc' : undefined,
+        protocol: 'oidc',
         providerName: typeof body.providerName === 'string' ? body.providerName : undefined,
         issuerUrl: typeof body.issuerUrl === 'string' ? body.issuerUrl : undefined,
         clientId: typeof body.clientId === 'string' ? body.clientId : undefined,
@@ -449,7 +602,6 @@ export function createApiRouter(): express.Router {
         adminGroupValue: typeof body.adminGroupValue === 'string' ? body.adminGroupValue : undefined,
         autoProvisionUsers: typeof body.autoProvisionUsers === 'boolean' ? body.autoProvisionUsers : undefined,
         allowLocalFallback: typeof body.allowLocalFallback === 'boolean' ? body.allowLocalFallback : undefined,
-        demoIdpEnabled: typeof body.demoIdpEnabled === 'boolean' ? body.demoIdpEnabled : undefined,
         oidcClientSecret: typeof body.oidcClientSecret === 'string' ? body.oidcClientSecret : undefined,
         clearOidcClientSecret: body.clearOidcClientSecret === true,
       });
@@ -1170,7 +1322,7 @@ export function createApiRouter(): express.Router {
         email: String(email || ''),
         displayName: String(displayName || ''),
         role: role === 'admin' ? 'admin' : 'member',
-        authSource: authSource === 'oidc' ? 'oidc' : authSource === 'saml' ? 'saml' : 'local',
+        authSource: authSource === 'oidc' ? 'oidc' : 'local',
         password: authSource === 'local' || !authSource ? String(password || '') : null,
         canShare: Boolean(canShare),
         groupIds: Array.isArray(groupIds) ? groupIds.map(String) : [],
@@ -1703,22 +1855,6 @@ export function createApiRouter(): express.Router {
       }
     }
   );
-
-  // --- Rust Backend Source Inspector ---
-  router.get('/system/rust-files', requireAuth, async (_req: AuthedRequest, res: Response) => {
-    const files: Array<{ path: string; content: string }> = [];
-    for (const rel of ALLOWED_RUST_FILES) {
-      const resolved = path.resolve(RUST_BACKEND_DIR, rel);
-      if (!resolved.startsWith(RUST_BACKEND_DIR + path.sep)) continue;
-      try {
-        const content = await fs.readFile(resolved, 'utf8');
-        files.push({ path: `rust-backend/${rel}`, content });
-      } catch {
-        // Skip if not generated yet
-      }
-    }
-    res.json({ files });
-  });
 
   // --- Vault & WebDAV Policy (Admin) ---
   router.get('/system/policy', requireAuth, requireAdmin, (_req: AuthedRequest, res: Response) => {

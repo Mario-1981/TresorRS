@@ -12,6 +12,7 @@ import {
   hasPersistentEncryptionKey,
   verifySecret,
 } from './crypto.ts';
+import { clearOidcCaches } from './oidc.ts';
 import { assertLoginPasswordPolicy } from './passwordPolicy.ts';
 import {
   createUserKdbx,
@@ -86,20 +87,71 @@ const DEFAULT_VAULT_POLICY: VaultPolicyConfig = {
   webdavRequireAppToken: false,
 };
 
+const LEGACY_DUMMY_ISSUER_URL = 'https://sso.unternehmen.example/realms/tresor';
+
 const DEFAULT_SSO_CONFIG: SsoConfig = {
-  enabled: true,
+  enabled: false,
   protocol: 'oidc',
-  providerName: 'Keycloak / Authentik SSO',
-  issuerUrl: 'https://sso.unternehmen.example/realms/tresor',
-  clientId: 'tresor-rs-web',
+  providerName: 'OpenID Connect SSO',
+  issuerUrl: '',
+  clientId: '',
   scopes: 'openid profile email groups',
   groupClaim: 'groups',
   adminGroupValue: 'tresor-admins',
   autoProvisionUsers: true,
   allowLocalFallback: true,
-  demoIdpEnabled: true,
   updatedAt: new Date().toISOString(),
 };
+
+function sanitizeLoadedSsoConfig(raw?: Partial<SsoConfig> | null): SsoConfig {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_SSO_CONFIG };
+  }
+  const rawIssuer = typeof raw.issuerUrl === 'string' ? raw.issuerUrl.trim() : '';
+  const isLegacyDummy = rawIssuer === LEGACY_DUMMY_ISSUER_URL;
+  const issuerUrl = isLegacyDummy ? '' : rawIssuer;
+  const clientId = isLegacyDummy && raw.clientId === 'tresor-rs-web'
+    ? ''
+    : typeof raw.clientId === 'string'
+      ? raw.clientId.trim()
+      : '';
+  const enabled = isLegacyDummy ? false : Boolean(raw.enabled);
+  const next: SsoConfig = {
+    enabled,
+    protocol: 'oidc',
+    providerName:
+      typeof raw.providerName === 'string' && raw.providerName.trim()
+        ? raw.providerName.trim()
+        : DEFAULT_SSO_CONFIG.providerName,
+    issuerUrl,
+    clientId,
+    scopes:
+      typeof raw.scopes === 'string' && raw.scopes.trim()
+        ? raw.scopes.trim()
+        : DEFAULT_SSO_CONFIG.scopes,
+    groupClaim:
+      typeof raw.groupClaim === 'string' && raw.groupClaim.trim()
+        ? raw.groupClaim.trim()
+        : DEFAULT_SSO_CONFIG.groupClaim,
+    adminGroupValue:
+      typeof raw.adminGroupValue === 'string'
+        ? raw.adminGroupValue.trim()
+        : DEFAULT_SSO_CONFIG.adminGroupValue,
+    autoProvisionUsers:
+      typeof raw.autoProvisionUsers === 'boolean'
+        ? raw.autoProvisionUsers
+        : DEFAULT_SSO_CONFIG.autoProvisionUsers,
+    allowLocalFallback:
+      typeof raw.allowLocalFallback === 'boolean'
+        ? raw.allowLocalFallback
+        : DEFAULT_SSO_CONFIG.allowLocalFallback,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+  };
+  if (typeof raw.oidcClientSecretEnc === 'string' && raw.oidcClientSecretEnc.trim()) {
+    next.oidcClientSecretEnc = raw.oidcClientSecretEnc.trim();
+  }
+  return next;
+}
 
 class VaultStore {
   private users = new Map<string, UserRecord>();
@@ -197,7 +249,7 @@ class VaultStore {
             groups: (parsed.groups || []).map((g) => ({ ...g, canShare: Boolean(g.canShare) })),
             shares: [],
             shareImports: [],
-            ssoConfig: parsed.ssoConfig ? { ...DEFAULT_SSO_CONFIG, ...parsed.ssoConfig } : { ...DEFAULT_SSO_CONFIG },
+            ssoConfig: sanitizeLoadedSsoConfig(parsed.ssoConfig),
             vaultPolicy: parsed.vaultPolicy
               ? { ...DEFAULT_VAULT_POLICY, ...parsed.vaultPolicy }
               : { ...DEFAULT_VAULT_POLICY },
@@ -235,7 +287,7 @@ class VaultStore {
             this.shareImports.set(`${imp.shareId}:${imp.userId}`, imp);
           }
         }
-        if (snapshot.ssoConfig) this.ssoConfig = { ...DEFAULT_SSO_CONFIG, ...snapshot.ssoConfig };
+        if (snapshot.ssoConfig) this.ssoConfig = sanitizeLoadedSsoConfig(snapshot.ssoConfig);
         if (snapshot.vaultPolicy) this.vaultPolicy = { ...DEFAULT_VAULT_POLICY, ...snapshot.vaultPolicy };
       } catch {
         if (!hasPersistentEncryptionKey()) {
@@ -244,7 +296,7 @@ class VaultStore {
         }
       }
     } else {
-      if (snapshot.ssoConfig) this.ssoConfig = { ...DEFAULT_SSO_CONFIG, ...snapshot.ssoConfig };
+      if (snapshot.ssoConfig) this.ssoConfig = sanitizeLoadedSsoConfig(snapshot.ssoConfig);
       if (snapshot.vaultPolicy) this.vaultPolicy = { ...DEFAULT_VAULT_POLICY, ...snapshot.vaultPolicy };
     }
 
@@ -261,7 +313,7 @@ class VaultStore {
           email: 'admin@tresor.local',
           displayName: 'System-Administrator',
           password: envAdminPassword,
-          seedDemoData: true,
+          seedDemoData: false,
           skipPolicyCheck: true,
         });
       }
@@ -1469,9 +1521,8 @@ class VaultStore {
     }
 
     const nextConfig: SsoConfig = {
-      ...this.ssoConfig,
       enabled: patch.enabled ?? this.ssoConfig.enabled,
-      protocol: patch.protocol === 'saml' ? 'saml' : patch.protocol === 'oidc' ? 'oidc' : this.ssoConfig.protocol,
+      protocol: 'oidc',
       providerName: patch.providerName !== undefined ? patch.providerName.trim() : this.ssoConfig.providerName,
       issuerUrl: patch.issuerUrl !== undefined ? patch.issuerUrl.trim() : this.ssoConfig.issuerUrl,
       clientId: patch.clientId !== undefined ? patch.clientId.trim() : this.ssoConfig.clientId,
@@ -1480,9 +1531,14 @@ class VaultStore {
       adminGroupValue: patch.adminGroupValue !== undefined ? patch.adminGroupValue.trim() : this.ssoConfig.adminGroupValue,
       autoProvisionUsers: patch.autoProvisionUsers ?? this.ssoConfig.autoProvisionUsers,
       allowLocalFallback: patch.allowLocalFallback ?? this.ssoConfig.allowLocalFallback,
-      demoIdpEnabled: patch.demoIdpEnabled ?? this.ssoConfig.demoIdpEnabled,
       updatedAt: new Date().toISOString(),
     };
+    if (nextConfig.enabled && (!nextConfig.issuerUrl || !nextConfig.clientId)) {
+      throw new Error('Für aktiviertes OpenID Connect sind Issuer / Discovery URL und Client ID erforderlich');
+    }
+    if (!nextConfig.enabled) {
+      nextConfig.allowLocalFallback = true;
+    }
     if (nextEncryptedSecret) {
       nextConfig.oidcClientSecretEnc = nextEncryptedSecret;
     } else {
@@ -1490,6 +1546,7 @@ class VaultStore {
     }
 
     this.ssoConfig = nextConfig;
+    clearOidcCaches();
     await this.getDb().saveSetting('sso_config', this.ssoConfig);
     return this.getSsoConfig();
   }
@@ -1516,11 +1573,14 @@ class VaultStore {
 
     let user =
       Array.from(this.users.values()).find((u) => u.ssoSubject && u.ssoSubject === claims.subject) ||
-      this.findUserByEmail(email);
+      (email ? this.findUserByEmail(email) : undefined);
 
     if (user) {
       if (!user.active) {
         throw new Error('Dieses Benutzerkonto ist gesperrt');
+      }
+      if (!user.ssoSubject && claims.subject) {
+        user.ssoSubject = claims.subject;
       }
       const nextGroups = Array.from(new Set([...user.groupIds, ...mappedGroupIds]));
       user.groupIds = nextGroups;
@@ -1549,22 +1609,11 @@ class VaultStore {
       email,
       displayName: claims.displayName.trim() || candidate,
       role: isAdminByClaim ? 'admin' : 'member',
-      authSource: this.ssoConfig.protocol,
+      authSource: 'oidc',
       ssoSubject: claims.subject,
       password: null,
       groupIds: mappedGroupIds,
-      seedEntries: [
-        {
-          folder: 'Persönlich',
-          title: 'Willkommen in Ihrem KDBX4-Tresor',
-          username: email,
-          password: generateKdbxPassword(20),
-          url: process.env.APP_URL || 'http://localhost:3000',
-          notes:
-            'Dieser Tresor wurde beim ersten SSO-Login automatisch als echte KDBX4-Datei erzeugt. Ihr KDBX4-Masterpasswort finden Sie unter "WebDAV & KeePass".',
-          tags: ['SSO'],
-        },
-      ],
+      seedEntries: [],
     });
 
     return { user, provisioned: true };

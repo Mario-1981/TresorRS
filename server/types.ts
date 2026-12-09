@@ -1,5 +1,5 @@
 export type UserRole = 'admin' | 'member';
-export type AuthSource = 'local' | 'oidc' | 'saml';
+export type AuthSource = 'local' | 'oidc';
 
 export interface UserRecord {
   id: string;
@@ -67,7 +67,7 @@ export type OidcClientSecretSource = 'env' | 'database' | 'none';
 
 export interface SsoConfig {
   enabled: boolean;
-  protocol: 'oidc' | 'saml';
+  protocol: 'oidc';
   providerName: string;
   issuerUrl: string;
   clientId: string;
@@ -76,7 +76,6 @@ export interface SsoConfig {
   adminGroupValue: string;
   autoProvisionUsers: boolean;
   allowLocalFallback: boolean;
-  demoIdpEnabled: boolean;
   updatedAt: string;
   /** AES-256-GCM encrypted OIDC client secret stored at rest; stripped before API responses */
   oidcClientSecretEnc?: string;
