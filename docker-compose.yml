@@ -22,7 +22,7 @@ services:
       VAULT_ENCRYPTION_KEY: ${VAULT_ENCRYPTION_KEY:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
-      # Datenbank-Backend: "sqlite" (Standard) oder "mariadb"
+      # Datenbank-Backend (rein über ENV gesteuert): "sqlite" (Standard) oder "mariadb"
       DB_TYPE: ${DB_TYPE:-sqlite}
       SQLITE_PATH: /app/data/tresor.db
       MARIADB_HOST: ${MARIADB_HOST:-mariadb}
@@ -31,8 +31,9 @@ services:
       MARIADB_PASSWORD: ${MARIADB_PASSWORD:-}
       MARIADB_DATABASE: ${MARIADB_DATABASE:-tresor_rs}
       MARIADB_SSL: ${MARIADB_SSL:-false}
-      # Tresor-Speicher (KDBX4 & WebDAV-Staging): "local" (Standard) oder "s3"
+      # Tresor-Speicher (KDBX4 & WebDAV-Staging): "local" (Standard), "s3" oder "webdav"
       STORAGE_TYPE: ${STORAGE_TYPE:-local}
+      # S3-Objektspeicher
       S3_ENDPOINT: ${S3_ENDPOINT:-}
       S3_REGION: ${S3_REGION:-eu-central-1}
       S3_BUCKET: ${S3_BUCKET:-}
@@ -42,6 +43,16 @@ services:
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
       S3_ENCRYPT_OBJECTS: ${S3_ENCRYPT_OBJECTS:-false}
       S3_OBFUSCATE_KEYS: ${S3_OBFUSCATE_KEYS:-false}
+      # Externer WebDAV-Speicher (Nextcloud, ownCloud, Hetzner Storage Box, ...)
+      WEBDAV_STORAGE_URL: ${WEBDAV_STORAGE_URL:-}
+      WEBDAV_STORAGE_USERNAME: ${WEBDAV_STORAGE_USERNAME:-}
+      WEBDAV_STORAGE_PASSWORD: ${WEBDAV_STORAGE_PASSWORD:-}
+      WEBDAV_STORAGE_PREFIX: ${WEBDAV_STORAGE_PREFIX:-tresor/}
+      WEBDAV_STORAGE_ENCRYPT_OBJECTS: ${WEBDAV_STORAGE_ENCRYPT_OBJECTS:-false}
+      WEBDAV_STORAGE_OBFUSCATE_KEYS: ${WEBDAV_STORAGE_OBFUSCATE_KEYS:-false}
+    # Hinweis für zustandslosen Betrieb (DB_TYPE=mariadb + STORAGE_TYPE=s3 oder webdav):
+    # Der Abschnitt "volumes:" kann vollständig weggelassen und der Container sogar mit
+    # "read_only: true" ohne lokalen Speicher betrieben werden!
     volumes:
       - tresor_data:/app/data
     security_opt:

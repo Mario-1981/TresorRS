@@ -291,6 +291,8 @@ export interface VaultPolicyConfig {
   autoPasswordLength: 24 | 32 | 40;
   webdavEnabled: boolean;
   webdavRequireAppToken: boolean;
+  sessionTimeoutMinutes: number;
+  slidingSessionRenewal: boolean;
 }
 
 export interface InitialGroupInput {
@@ -338,6 +340,11 @@ export interface DatabaseMigrationLogEntry {
 
 export interface DatabaseStatusDto {
   activeEngine: DatabaseEngine;
+  configuredViaEnv: boolean;
+  statelessMode: boolean;
+  syncTargetEngine: DatabaseEngine;
+  syncTargetConfigured: boolean;
+  syncTargetLabel: string;
   sqlitePath: string;
   sqliteFileSizeBytes: number;
   sqliteJournalMode: string;
@@ -382,8 +389,9 @@ export interface DatabaseMigrationReport {
   migratedAt: string;
 }
 
-export type StorageBackendType = 'local' | 's3';
-export type S3SecretSource = 'env' | 'database' | 'none';
+export type StorageBackendType = 'local' | 's3' | 'webdav';
+export type StorageSecretSource = 'env' | 'database' | 'none';
+export type S3SecretSource = StorageSecretSource;
 
 export interface S3ConfigInput {
   endpoint: string;
@@ -393,6 +401,15 @@ export interface S3ConfigInput {
   accessKeyId: string;
   secretAccessKey: string;
   forcePathStyle: boolean;
+  encryptObjects: boolean;
+  obfuscateKeys: boolean;
+}
+
+export interface WebDavStorageConfigInput {
+  url: string;
+  username: string;
+  password: string;
+  prefix: string;
   encryptObjects: boolean;
   obfuscateKeys: boolean;
 }
@@ -411,6 +428,8 @@ export interface StorageMigrationLogEntry {
 
 export interface StorageStatusDto {
   activeBackend: StorageBackendType;
+  dbEngine: DatabaseEngine;
+  statelessMode: boolean;
   localVaultsDir: string;
   localObjectCount: number;
   localTotalBytes: number;
@@ -426,9 +445,19 @@ export interface StorageStatusDto {
   s3EncryptObjects: boolean;
   s3ObfuscateKeys: boolean;
   s3SecretConfigured: boolean;
-  s3SecretSource: S3SecretSource;
+  s3SecretSource: StorageSecretSource;
   s3SecretStoredInDb: boolean;
   s3SecretDecryptable: boolean;
+  webdavConfigured: boolean;
+  webdavUrl: string;
+  webdavUsername: string;
+  webdavPrefix: string;
+  webdavEncryptObjects: boolean;
+  webdavObfuscateKeys: boolean;
+  webdavPasswordConfigured: boolean;
+  webdavPasswordSource: StorageSecretSource;
+  webdavPasswordStoredInDb: boolean;
+  webdavPasswordDecryptable: boolean;
   persistenceConfigured: boolean;
   s3FallbackWarning: string | null;
   migrations: StorageMigrationLogEntry[];

@@ -171,6 +171,10 @@ export function generateSessionToken(): string {
   return crypto.randomBytes(32).toString('base64url');
 }
 
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
 export function computeEtag(buffer: Uint8Array | Buffer): string {
   return `"${crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 24)}"`;
 }

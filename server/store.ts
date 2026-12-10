@@ -9,6 +9,7 @@ import {
   generateSessionToken,
   generateWebDavToken,
   hashSecret,
+  hashSessionToken,
   hasPersistentEncryptionKey,
   verifySecret,
 } from './crypto.ts';
@@ -24,14 +25,12 @@ import {
 import {
   CURRENT_SCHEMA_VERSION,
   generateSqlExport,
-  loadPersistedDbConfig,
   MariaDbAdapter,
   migrateBetweenAdapters,
+  readEnvDbType,
   readEnvMariaDbConfig,
   resolveSafeSqlitePath,
-  savePersistedDbConfig,
   SqliteAdapter,
-  validateMariaDbConfig,
   type DatabaseAdapter,
   type MigrationReport,
 } from './db.ts';
@@ -39,8 +38,11 @@ import {
   LocalVaultStorageAdapter,
   migrateVaultFilesBetweenAdapters,
   readEnvS3Config,
+  readEnvWebDavStorageConfig,
   S3VaultStorageAdapter,
   validateS3Config,
+  validateWebDavStorageConfig,
+  WebDavVaultStorageAdapter,
   type StagingFileStat,
   type VaultStorageAdapter,
 } from './storage.ts';
@@ -53,11 +55,11 @@ import {
   type MariaDbConfigInput,
   type OidcClientSecretSource,
   type OutgoingShareDto,
+  type PersistedSessionRecord,
   type PersistedStorageConfig,
   type PublicGroup,
   type PublicUser,
   type S3ConfigInput,
-  type S3SecretSource,
   type SessionRecord,
   type ShareDirectoryDto,
   type ShareFieldOptions,
@@ -68,6 +70,7 @@ import {
   type StorageBackendType,
   type StorageMigrationLogEntry,
   type StorageMigrationReport,
+  type StorageSecretSource,
   type StorageStatusDto,
   type StorageTestResult,
   type UserRecord,
@@ -76,6 +79,7 @@ import {
   type VaultShareImportRecord,
   type VaultShareRecord,
   type WebDavLockRecord,
+  type WebDavStorageConfigInput,
 } from './types.ts';
 
 const DATA_DIR = process.env.DATA_DIR
@@ -102,6 +106,8 @@ const DEFAULT_VAULT_POLICY: VaultPolicyConfig = {
   autoPasswordLength: 32,
   webdavEnabled: true,
   webdavRequireAppToken: false,
+  sessionTimeoutMinutes: 480,
+  slidingSessionRenewal: true,
 };
 
 const LEGACY_DUMMY_ISSUER_URL = 'https://sso.unternehmen.example/realms/tresor';
@@ -175,7 +181,7 @@ class VaultStore {
   private groups = new Map<string, GroupRecord>();
   private shares = new Map<string, VaultShareRecord>();
   private shareImports = new Map<string, VaultShareImportRecord>();
-  private sessions = new Map<string, SessionRecord>();
+  private sessions = new Map<string, PersistedSessionRecord>();
   private locks = new Map<string, WebDavLockRecord>();
   private ssoConfig: SsoConfig = { ...DEFAULT_SSO_CONFIG };
   private vaultPolicy: VaultPolicyConfig = { ...DEFAULT_VAULT_POLICY };
@@ -212,50 +218,34 @@ class VaultStore {
     await this.initPromise;
   }
 
+  private isStatelessMode(): boolean {
+    return this.db?.engine === 'mariadb' && this.storage.backend !== 'local';
+  }
+
   private async _initInternal(): Promise<void> {
-    await fs.mkdir(VAULTS_DIR, { recursive: true });
-    await fs.mkdir(STAGING_DIR, { recursive: true });
+    const desiredEngine = readEnvDbType();
+    this.sqlitePath = resolveSafeSqlitePath(process.env.SQLITE_PATH);
+    this.mariadbConfig = readEnvMariaDbConfig();
 
-    const persisted = await loadPersistedDbConfig();
-    const envMaria = readEnvMariaDbConfig();
-
-    this.sqlitePath = resolveSafeSqlitePath(persisted?.sqlitePath || process.env.SQLITE_PATH);
-    if (persisted?.mariadb) {
-      try {
-        this.mariadbConfig = validateMariaDbConfig({
-          host: persisted.mariadb.host,
-          port: persisted.mariadb.port,
-          user: persisted.mariadb.user,
-          password: persisted.mariadb.passwordEnc ? decryptSecret(persisted.mariadb.passwordEnc) : '',
-          database: persisted.mariadb.database,
-          ssl: persisted.mariadb.ssl,
-        });
-      } catch {
-        this.mariadbConfig = envMaria;
+    if (desiredEngine === 'mariadb') {
+      if (!this.mariadbConfig) {
+        throw new Error(
+          'DB_TYPE=mariadb ist gesetzt, aber MARIADB_HOST, MARIADB_USER oder MARIADB_DATABASE fehlen in den Umgebungsvariablen.'
+        );
       }
-    } else {
-      this.mariadbConfig = envMaria;
-    }
-
-    const desiredEngine: DatabaseEngine =
-      persisted?.activeEngine ||
-      (process.env.DB_TYPE?.trim().toLowerCase() === 'mariadb' ? 'mariadb' : 'sqlite');
-
-    if (desiredEngine === 'mariadb' && this.mariadbConfig) {
       const mariaAdapter = new MariaDbAdapter(this.mariadbConfig);
       try {
         await mariaAdapter.initSchema();
         this.db = mariaAdapter;
       } catch (err) {
         await mariaAdapter.close().catch(() => undefined);
-        console.warn(
-          '[TresorRS] MariaDB beim Start nicht erreichbar, falle zurück auf lokale SQLite-Datenbank:',
-          err instanceof Error ? err.message : err
+        throw new Error(
+          `MariaDB (${this.mariadbConfig.host}:${this.mariadbConfig.port}/${this.mariadbConfig.database}) beim Start nicht erreichbar: ${
+            err instanceof Error ? err.message : String(err)
+          }`
         );
       }
-    }
-
-    if (!this.db) {
+    } else {
       const sqliteAdapter = new SqliteAdapter(this.sqlitePath);
       await sqliteAdapter.initSchema();
       this.db = sqliteAdapter;
@@ -264,8 +254,8 @@ class VaultStore {
     const db = this.getDb();
     let snapshot = await db.readSnapshot();
 
-    // One-time import from legacy data/state.json if DB is empty
-    if (snapshot.users.length === 0 && hasPersistentEncryptionKey()) {
+    // One-time import from legacy data/state.json only in local SQLite mode (never touch local disk in MariaDB mode)
+    if (db.engine === 'sqlite' && snapshot.users.length === 0 && hasPersistentEncryptionKey()) {
       try {
         const raw = await fs.readFile(LEGACY_STATE_FILE, 'utf8');
         const parsed = JSON.parse(raw) as LegacyPersistedState;
@@ -338,6 +328,7 @@ class VaultStore {
 
     await db.saveSetting('sso_config', this.ssoConfig);
     await db.saveSetting('vault_policy', this.vaultPolicy);
+    await db.pruneExpiredSessions(Date.now()).catch(() => undefined);
 
     // If ADMIN_PASSWORD env var is set, ensure an admin user exists and matches it
     const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
@@ -486,6 +477,10 @@ class VaultStore {
 
   async updateVaultPolicy(patch: Partial<VaultPolicyConfig>): Promise<VaultPolicyConfig> {
     const allowedLengths = new Set([24, 32, 40]);
+    const rawTimeout =
+      typeof patch.sessionTimeoutMinutes === 'number' && Number.isFinite(patch.sessionTimeoutMinutes)
+        ? Math.min(43200, Math.max(15, Math.round(patch.sessionTimeoutMinutes)))
+        : this.vaultPolicy.sessionTimeoutMinutes;
     this.vaultPolicy = {
       kdfProfile:
         patch.kdfProfile === 'high' || patch.kdfProfile === 'balanced' || patch.kdfProfile === 'standard'
@@ -505,6 +500,11 @@ class VaultStore {
         typeof patch.webdavRequireAppToken === 'boolean'
           ? patch.webdavRequireAppToken
           : this.vaultPolicy.webdavRequireAppToken,
+      sessionTimeoutMinutes: rawTimeout,
+      slidingSessionRenewal:
+        typeof patch.slidingSessionRenewal === 'boolean'
+          ? patch.slidingSessionRenewal
+          : this.vaultPolicy.slidingSessionRenewal,
     };
     await this.getDb().saveSetting('vault_policy', this.vaultPolicy);
     return this.getVaultPolicy();
@@ -904,7 +904,7 @@ class VaultStore {
     if (patch.active !== undefined) {
       user.active = patch.active;
       if (!user.active) {
-        this.revokeUserSessions(user.id);
+        await this.revokeUserSessions(user.id);
       }
     }
     if (patch.canShare !== undefined) {
@@ -932,7 +932,7 @@ class VaultStore {
         throw new Error('Der letzte aktive Administrator kann nicht gelöscht werden');
       }
     }
-    this.revokeUserSessions(id);
+    await this.revokeUserSessions(id);
     this.users.delete(id);
     for (const [sid, s] of this.shares.entries()) {
       if (s.ownerUserId === id || (s.targetType === 'user' && s.targetId === id)) {
@@ -1060,44 +1060,97 @@ class VaultStore {
     return null;
   }
 
-  createSession(userId: string, authMethod: 'local' | 'sso'): SessionRecord {
+  private getSessionTtlMs(): number {
+    const mins = Number.isFinite(this.vaultPolicy.sessionTimeoutMinutes)
+      ? Math.min(43200, Math.max(15, Math.round(this.vaultPolicy.sessionTimeoutMinutes)))
+      : 480;
+    return mins * 60 * 1000;
+  }
+
+  async createSession(userId: string, authMethod: 'local' | 'sso'): Promise<SessionRecord> {
     const now = Date.now();
-    const record: SessionRecord = {
-      token: generateSessionToken(),
+    const token = generateSessionToken();
+    const tokenHash = hashSessionToken(token);
+    const expiresAt = now + this.getSessionTtlMs();
+    const persisted: PersistedSessionRecord = {
+      tokenHash,
       userId,
       createdAt: now,
-      expiresAt: now + 12 * 60 * 60 * 1000,
+      expiresAt,
+      lastActivityAt: now,
       authMethod,
     };
-    this.sessions.set(record.token, record);
-    return record;
+    this.sessions.set(tokenHash, persisted);
+    await this.getDb().upsertSession(persisted);
+    return {
+      token,
+      userId,
+      createdAt: now,
+      expiresAt,
+      lastActivityAt: now,
+      authMethod,
+    };
   }
 
-  getSession(token: string): { session: SessionRecord; user: UserRecord } | null {
-    const session = this.sessions.get(token);
-    if (!session) return null;
-    if (session.expiresAt < Date.now()) {
-      this.sessions.delete(token);
+  async getSession(
+    token: string
+  ): Promise<{ session: PersistedSessionRecord; user: UserRecord; renewed: boolean } | null> {
+    const tokenHash = hashSessionToken(token);
+    let session = this.sessions.get(tokenHash);
+    if (!session) {
+      const fromDb = await this.getDb().getSessionByHash(tokenHash);
+      if (!fromDb) return null;
+      session = fromDb;
+      this.sessions.set(tokenHash, session);
+    }
+
+    const now = Date.now();
+    if (session.expiresAt <= now) {
+      this.sessions.delete(tokenHash);
+      await this.getDb().deleteSessionByHash(tokenHash).catch(() => undefined);
       return null;
     }
+
     const user = this.users.get(session.userId);
     if (!user || !user.active) {
-      this.sessions.delete(token);
+      this.sessions.delete(tokenHash);
+      await this.getDb().deleteSessionByHash(tokenHash).catch(() => undefined);
       return null;
     }
-    return { session, user };
-  }
 
-  revokeSession(token: string): void {
-    this.sessions.delete(token);
-  }
-
-  revokeUserSessions(userId: string): void {
-    for (const [token, sess] of this.sessions.entries()) {
-      if (sess.userId === userId) {
-        this.sessions.delete(token);
+    let renewed = false;
+    if (this.vaultPolicy.slidingSessionRenewal !== false) {
+      const ttlMs = this.getSessionTtlMs();
+      const refreshThresholdMs = Math.min(2 * 60 * 1000, Math.max(15 * 1000, Math.floor(ttlMs * 0.1)));
+      if (now - session.lastActivityAt >= refreshThresholdMs || session.expiresAt - now < Math.floor(ttlMs * 0.85)) {
+        session.lastActivityAt = now;
+        session.expiresAt = now + ttlMs;
+        this.sessions.set(tokenHash, session);
+        await this.getDb().upsertSession(session).catch(() => undefined);
+        renewed = true;
       }
     }
+
+    return { session, user, renewed };
+  }
+
+  async revokeSession(token: string): Promise<void> {
+    const tokenHash = hashSessionToken(token);
+    this.sessions.delete(tokenHash);
+    await this.getDb().deleteSessionByHash(tokenHash).catch(() => undefined);
+  }
+
+  async revokeUserSessions(userId: string): Promise<void> {
+    for (const [tokenHash, sess] of this.sessions.entries()) {
+      if (sess.userId === userId) {
+        this.sessions.delete(tokenHash);
+      }
+    }
+    await this.getDb().deleteSessionsByUser(userId).catch(() => undefined);
+  }
+
+  clearInMemorySessionCache(): void {
+    this.sessions.clear();
   }
 
   // Group management
@@ -1696,38 +1749,26 @@ class VaultStore {
   }
 
   // ============================================================================
-  // Database Status, Connection Testing, Live Migration & Offline SQL Export
+  // Database Status, Env-Configured DB Sync & Offline SQL Export
   // ============================================================================
-  private resolveMariaDbInput(input?: Partial<MariaDbConfigInput>): MariaDbConfigInput {
-    const existing = this.mariadbConfig;
-    const providedPassword =
-      typeof input?.password === 'string' && input.password.length > 0
-        ? input.password
-        : existing?.password || '';
-    return validateMariaDbConfig({
-      host: input?.host ?? existing?.host ?? '',
-      port: input?.port ?? existing?.port ?? 3306,
-      user: input?.user ?? existing?.user ?? '',
-      password: providedPassword,
-      database: input?.database ?? existing?.database ?? '',
-      ssl: input?.ssl ?? existing?.ssl ?? false,
-    });
-  }
-
   async getDatabaseStatus(): Promise<DatabaseStatusDto> {
     const db = this.getDb();
+    this.mariadbConfig = readEnvMariaDbConfig();
+    this.sqlitePath = resolveSafeSqlitePath(process.env.SQLITE_PATH);
+
     const [serverVersion, tableCounts, snapshot] = await Promise.all([
       db.getServerVersion(),
       db.getTableCounts(),
       db.readSnapshot(),
     ]);
 
+    const statelessMode = this.isStatelessMode();
     let sqliteFileSizeBytes = 0;
     let sqliteJournalMode = 'wal';
     if (db instanceof SqliteAdapter) {
       sqliteFileSizeBytes = await db.getFileSizeBytes();
       sqliteJournalMode = db.getJournalMode();
-    } else {
+    } else if (!statelessMode) {
       try {
         const st = await fs.stat(this.sqlitePath);
         sqliteFileSizeBytes = st.size;
@@ -1736,9 +1777,26 @@ class VaultStore {
       }
     }
 
+    const syncTargetEngine: DatabaseEngine = db.engine === 'sqlite' ? 'mariadb' : 'sqlite';
+    const syncTargetConfigured =
+      syncTargetEngine === 'mariadb'
+        ? Boolean(this.mariadbConfig)
+        : !statelessMode || Boolean(process.env.SQLITE_PATH?.trim());
+    const syncTargetLabel =
+      syncTargetEngine === 'mariadb'
+        ? this.mariadbConfig
+          ? `${this.mariadbConfig.user}@${this.mariadbConfig.host}:${this.mariadbConfig.port}/${this.mariadbConfig.database}${this.mariadbConfig.ssl ? ' (TLS)' : ''}`
+          : 'Nicht über Umgebungsvariablen (MARIADB_*) konfiguriert'
+        : path.relative(process.cwd(), this.sqlitePath) || this.sqlitePath;
+
     return {
       activeEngine: db.engine,
-      sqlitePath: path.relative(process.cwd(), this.sqlitePath),
+      configuredViaEnv: true,
+      statelessMode,
+      syncTargetEngine,
+      syncTargetConfigured,
+      syncTargetLabel,
+      sqlitePath: path.relative(process.cwd(), this.sqlitePath) || this.sqlitePath,
       sqliteFileSizeBytes,
       sqliteJournalMode,
       mariadbConfigured: Boolean(this.mariadbConfig),
@@ -1757,8 +1815,6 @@ class VaultStore {
 
   async testDatabaseConnection(input: {
     engine: DatabaseEngine;
-    mariadb?: Partial<MariaDbConfigInput>;
-    sqlitePath?: string;
   }): Promise<{
     ok: boolean;
     engine: DatabaseEngine;
@@ -1767,8 +1823,16 @@ class VaultStore {
     targetLabel: string;
   }> {
     const started = performance.now();
+    this.mariadbConfig = readEnvMariaDbConfig();
+    this.sqlitePath = resolveSafeSqlitePath(process.env.SQLITE_PATH);
+
     if (input.engine === 'mariadb') {
-      const cfg = this.resolveMariaDbInput(input.mariadb);
+      if (!this.mariadbConfig) {
+        throw new Error(
+          'MariaDB ist nicht über Umgebungsvariablen konfiguriert (erforderlich: MARIADB_HOST, MARIADB_USER, MARIADB_PASSWORD, MARIADB_DATABASE).'
+        );
+      }
+      const cfg = this.mariadbConfig;
       const adapter = new MariaDbAdapter(cfg);
       try {
         const serverVersion = await adapter.getServerVersion();
@@ -1784,7 +1848,7 @@ class VaultStore {
       }
     }
 
-    const safePath = resolveSafeSqlitePath(input.sqlitePath || path.basename(this.sqlitePath));
+    const safePath = this.sqlitePath;
     const adapter = new SqliteAdapter(safePath);
     try {
       await adapter.initSchema();
@@ -1794,7 +1858,7 @@ class VaultStore {
         engine: 'sqlite',
         serverVersion,
         latencyMs: Math.round(performance.now() - started),
-        targetLabel: path.relative(process.cwd(), safePath),
+        targetLabel: path.relative(process.cwd(), safePath) || safePath,
       };
     } finally {
       await adapter.close().catch(() => undefined);
@@ -1803,78 +1867,55 @@ class VaultStore {
 
   async migrateDatabase(input: {
     targetEngine: DatabaseEngine;
-    mariadb?: Partial<MariaDbConfigInput>;
-    sqlitePath?: string;
-    switchActive?: boolean;
   }): Promise<{ report: MigrationReport; status: DatabaseStatusDto }> {
     if (this.migrationLock) {
-      throw new Error('Eine Datenbank-Migration läuft bereits');
+      throw new Error('Eine Datenbank-Synchronisation läuft bereits');
     }
     this.migrationLock = true;
     let targetAdapter: DatabaseAdapter | null = null;
-    let switched = false;
 
     try {
       const source = this.getDb();
-      let nextSqlitePath = this.sqlitePath;
-      let nextMariaConfig = this.mariadbConfig;
+      this.mariadbConfig = readEnvMariaDbConfig();
+      this.sqlitePath = resolveSafeSqlitePath(process.env.SQLITE_PATH);
+
+      if (input.targetEngine === source.engine) {
+        throw new Error(
+          `Quell- und Ziel-Datenbank sind identisch (${source.engine.toUpperCase()}). Zum Wechsel der aktiven Datenbank setzen Sie DB_TYPE in den Umgebungsvariablen und starten den Container neu.`
+        );
+      }
 
       if (input.targetEngine === 'mariadb') {
-        const cfg = this.resolveMariaDbInput(input.mariadb);
-        if (
-          source instanceof MariaDbAdapter &&
-          source.config.host === cfg.host &&
-          source.config.port === cfg.port &&
-          source.config.database === cfg.database
-        ) {
-          throw new Error('Quell- und Ziel-MariaDB-Datenbank sind identisch');
+        if (!this.mariadbConfig) {
+          throw new Error(
+            'MariaDB ist nicht über Umgebungsvariablen konfiguriert (erforderlich: MARIADB_HOST, MARIADB_USER, MARIADB_PASSWORD, MARIADB_DATABASE).'
+          );
         }
-        nextMariaConfig = cfg;
-        targetAdapter = new MariaDbAdapter(cfg);
+        targetAdapter = new MariaDbAdapter(this.mariadbConfig);
       } else {
-        const safePath = resolveSafeSqlitePath(input.sqlitePath || 'tresor.db');
-        if (source instanceof SqliteAdapter && source.filePath === safePath) {
-          throw new Error('Quell- und Ziel-SQLite-Datei sind identisch — wählen Sie einen anderen Dateinamen oder MariaDB als Ziel');
-        }
-        nextSqlitePath = safePath;
-        targetAdapter = new SqliteAdapter(safePath);
+        targetAdapter = new SqliteAdapter(this.sqlitePath);
       }
 
       const report = await migrateBetweenAdapters(source, targetAdapter);
 
-      if (input.switchActive !== false) {
-        const previous = this.db;
-        this.db = targetAdapter;
-        this.sqlitePath = nextSqlitePath;
-        this.mariadbConfig = nextMariaConfig;
-        switched = true;
-        if (previous && previous !== targetAdapter) {
-          await previous.close().catch(() => undefined);
-        }
-        await savePersistedDbConfig(this.db.engine, this.sqlitePath, this.mariadbConfig);
-      } else {
-        // Also record log entry in source DB so audit trail stays visible even without switching
-        await source.appendMigrationLog({
-          id: `${report.id}_src`,
-          sourceEngine: report.sourceEngine,
-          targetEngine: report.targetEngine,
-          usersMigrated: report.usersMigrated,
-          groupsMigrated: report.groupsMigrated,
-          membershipsMigrated: report.membershipsMigrated,
-          settingsMigrated: report.settingsMigrated,
-          status: 'completed',
-          summary: `Kopie ohne Umschaltung: ${report.sourceEngine.toUpperCase()} → ${report.targetEngine.toUpperCase()} (${report.usersMigrated} Benutzer, ${report.durationMs} ms)`,
-          migratedAt: report.migratedAt,
-        });
-        if (input.targetEngine === 'mariadb' && nextMariaConfig) {
-          this.mariadbConfig = nextMariaConfig;
-        }
-      }
+      // Record sync log entry in active source DB (never switches active engine at runtime; DB_TYPE env controls active engine)
+      await source.appendMigrationLog({
+        id: `${report.id}_src`,
+        sourceEngine: report.sourceEngine,
+        targetEngine: report.targetEngine,
+        usersMigrated: report.usersMigrated,
+        groupsMigrated: report.groupsMigrated,
+        membershipsMigrated: report.membershipsMigrated,
+        settingsMigrated: report.settingsMigrated,
+        status: 'completed',
+        summary: `Datenbank-Sync: ${report.sourceEngine.toUpperCase()} → ${report.targetEngine.toUpperCase()} (${report.usersMigrated} Benutzer, ${report.groupsMigrated} Gruppen, ${report.durationMs} ms)`,
+        migratedAt: report.migratedAt,
+      });
 
       const status = await this.getDatabaseStatus();
       return { report, status };
     } finally {
-      if (targetAdapter && !switched) {
+      if (targetAdapter) {
         await targetAdapter.close().catch(() => undefined);
       }
       this.migrationLock = false;
@@ -1897,17 +1938,65 @@ class VaultStore {
   }
 
   // ============================================================================
-  // Vault & WebDAV Object Storage (Local Filesystem <-> S3-Compatible Storage)
+  // Vault & WebDAV Object Storage (Local Filesystem <-> S3 <-> External WebDAV)
   // ============================================================================
   private getS3SecretStatus(): {
     configured: boolean;
-    source: S3SecretSource;
+    source: StorageSecretSource;
     storedInDb: boolean;
     decryptable: boolean;
     secret: string;
   } {
     const envSecret = process.env.S3_SECRET_ACCESS_KEY?.trim() || '';
     const enc = this.storageConfig.s3?.secretAccessKeyEnc?.trim() || '';
+    let dbSecret = '';
+    let decryptable = false;
+    if (enc) {
+      try {
+        dbSecret = decryptSecret(enc);
+        decryptable = dbSecret.length > 0;
+      } catch {
+        dbSecret = '';
+        decryptable = false;
+      }
+    }
+
+    if (envSecret) {
+      return {
+        configured: true,
+        source: 'env',
+        storedInDb: Boolean(enc),
+        decryptable,
+        secret: envSecret,
+      };
+    }
+    if (dbSecret) {
+      return {
+        configured: true,
+        source: 'database',
+        storedInDb: true,
+        decryptable: true,
+        secret: dbSecret,
+      };
+    }
+    return {
+      configured: false,
+      source: 'none',
+      storedInDb: Boolean(enc),
+      decryptable: false,
+      secret: '',
+    };
+  }
+
+  private getWebDavPasswordStatus(): {
+    configured: boolean;
+    source: StorageSecretSource;
+    storedInDb: boolean;
+    decryptable: boolean;
+    secret: string;
+  } {
+    const envSecret = process.env.WEBDAV_STORAGE_PASSWORD ?? '';
+    const enc = this.storageConfig.webdav?.passwordEnc?.trim() || '';
     let dbSecret = '';
     let decryptable = false;
     if (enc) {
@@ -2012,53 +2101,154 @@ class VaultStore {
     );
   }
 
+  private resolveWebDavConfigInput(
+    input?: Partial<WebDavStorageConfigInput>,
+    options: { requireSecret?: boolean } = {}
+  ): WebDavStorageConfigInput {
+    const envCfg = (() => {
+      try {
+        return readEnvWebDavStorageConfig();
+      } catch {
+        return null;
+      }
+    })();
+    const dbCfg = this.storageConfig.webdav;
+    const secretStatus = this.getWebDavPasswordStatus();
+
+    const providedPassword =
+      typeof input?.password === 'string' && input.password.length > 0
+        ? input.password
+        : secretStatus.secret;
+
+    const url =
+      input?.url !== undefined
+        ? input.url
+        : dbCfg?.url ?? envCfg?.url ?? '';
+    const username =
+      input?.username !== undefined
+        ? input.username
+        : dbCfg?.username ?? envCfg?.username ?? '';
+    const prefix =
+      input?.prefix !== undefined
+        ? input.prefix
+        : dbCfg?.prefix ?? envCfg?.prefix ?? '';
+    const encryptObjects =
+      typeof input?.encryptObjects === 'boolean'
+        ? input.encryptObjects
+        : dbCfg?.encryptObjects ?? envCfg?.encryptObjects ?? false;
+    const obfuscateKeys =
+      typeof input?.obfuscateKeys === 'boolean'
+        ? input.obfuscateKeys
+        : dbCfg?.obfuscateKeys ?? envCfg?.obfuscateKeys ?? false;
+
+    return validateWebDavStorageConfig(
+      {
+        url,
+        username,
+        password: providedPassword,
+        prefix,
+        encryptObjects,
+        obfuscateKeys,
+      },
+      options
+    );
+  }
+
   private async initializeStorageBackend(): Promise<void> {
     this.s3FallbackWarning = null;
+
+    const envStorageType = process.env.STORAGE_TYPE?.trim().toLowerCase() || '';
+    if (envStorageType && envStorageType !== 'local' && envStorageType !== 's3' && envStorageType !== 'webdav') {
+      throw new Error(`Ungültiger Wert für STORAGE_TYPE="${process.env.STORAGE_TYPE}" (erwartet: "local", "s3" oder "webdav")`);
+    }
+
+    const desiredBackend: StorageBackendType =
+      envStorageType === 's3' || envStorageType === 'webdav' || envStorageType === 'local'
+        ? envStorageType
+        : this.storageConfig.activeBackend === 's3' || this.storageConfig.activeBackend === 'webdav'
+          ? this.storageConfig.activeBackend
+          : 'local';
+
+    const strictRemote = this.db?.engine === 'mariadb' && (envStorageType === 's3' || envStorageType === 'webdav');
+
+    if (desiredBackend === 's3') {
+      try {
+        const s3Cfg = this.resolveS3ConfigInput(undefined, { requireSecret: true });
+        const s3Adapter = new S3VaultStorageAdapter(s3Cfg);
+        await s3Adapter.listVaultSummary();
+        this.storage = s3Adapter;
+        this.storageConfig = {
+          ...this.storageConfig,
+          activeBackend: 's3',
+          s3: {
+            endpoint: s3Cfg.endpoint,
+            region: s3Cfg.region,
+            bucket: s3Cfg.bucket,
+            prefix: s3Cfg.prefix,
+            accessKeyId: s3Cfg.accessKeyId,
+            secretAccessKeyEnc: this.storageConfig.s3?.secretAccessKeyEnc,
+            forcePathStyle: s3Cfg.forcePathStyle,
+            encryptObjects: s3Cfg.encryptObjects,
+            obfuscateKeys: s3Cfg.obfuscateKeys,
+          },
+          updatedAt: this.storageConfig.updatedAt || new Date().toISOString(),
+        };
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (strictRemote) {
+          throw new Error(
+            `Zustandsloser Modus (DB_TYPE=mariadb + STORAGE_TYPE=s3): S3-Speicher beim Start nicht erreichbar (${msg}). Kein lokaler Fallback aktiviert.`
+          );
+        }
+        this.s3FallbackWarning = `S3-Speicher beim Start nicht erreichbar (${msg}) — Fallback auf lokales Dateisystem aktiv.`;
+        console.warn('[TresorRS]', this.s3FallbackWarning);
+      }
+    } else if (desiredBackend === 'webdav') {
+      try {
+        const wdCfg = this.resolveWebDavConfigInput(undefined, { requireSecret: true });
+        const wdAdapter = new WebDavVaultStorageAdapter(wdCfg);
+        await wdAdapter.listVaultSummary();
+        this.storage = wdAdapter;
+        this.storageConfig = {
+          ...this.storageConfig,
+          activeBackend: 'webdav',
+          webdav: {
+            url: wdCfg.url,
+            username: wdCfg.username,
+            passwordEnc: this.storageConfig.webdav?.passwordEnc,
+            prefix: wdCfg.prefix,
+            encryptObjects: wdCfg.encryptObjects,
+            obfuscateKeys: wdCfg.obfuscateKeys,
+          },
+          updatedAt: this.storageConfig.updatedAt || new Date().toISOString(),
+        };
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (strictRemote) {
+          throw new Error(
+            `Zustandsloser Modus (DB_TYPE=mariadb + STORAGE_TYPE=webdav): WebDAV-Speicher beim Start nicht erreichbar (${msg}). Kein lokaler Fallback aktiviert.`
+          );
+        }
+        this.s3FallbackWarning = `WebDAV-Speicher beim Start nicht erreichbar (${msg}) — Fallback auf lokales Dateisystem aktiv.`;
+        console.warn('[TresorRS]', this.s3FallbackWarning);
+      }
+    }
+
+    // Only create local directories when local storage is actually active
     await this.localStorage.ensureDirectories();
-
-    const envStorageType = process.env.STORAGE_TYPE?.trim().toLowerCase();
-    const wantsS3 =
-      envStorageType === 's3' ||
-      (envStorageType !== 'local' && this.storageConfig.activeBackend === 's3');
-
-    if (!wantsS3) {
-      this.storage = this.localStorage;
-      return;
-    }
-
-    try {
-      const s3Cfg = this.resolveS3ConfigInput(undefined, { requireSecret: true });
-      const s3Adapter = new S3VaultStorageAdapter(s3Cfg);
-      // Verify bucket reachability on startup with a read-only listing call
-      await s3Adapter.listVaultSummary();
-      this.storage = s3Adapter;
-      this.storageConfig = {
-        activeBackend: 's3',
-        s3: {
-          endpoint: s3Cfg.endpoint,
-          region: s3Cfg.region,
-          bucket: s3Cfg.bucket,
-          prefix: s3Cfg.prefix,
-          accessKeyId: s3Cfg.accessKeyId,
-          secretAccessKeyEnc: this.storageConfig.s3?.secretAccessKeyEnc,
-          forcePathStyle: s3Cfg.forcePathStyle,
-          encryptObjects: s3Cfg.encryptObjects,
-          obfuscateKeys: s3Cfg.obfuscateKeys,
-        },
-        updatedAt: this.storageConfig.updatedAt || new Date().toISOString(),
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.s3FallbackWarning = `S3-Speicher beim Start nicht erreichbar (${msg}) — Fallback auf lokales Dateisystem aktiv.`;
-      console.warn('[TresorRS]', this.s3FallbackWarning);
-      this.storage = this.localStorage;
-    }
+    this.storage = this.localStorage;
   }
 
   async getStorageStatus(): Promise<StorageStatusDto> {
-    const localSummary = await this.localStorage.listVaultSummary();
+    const statelessMode = this.isStatelessMode();
+    const localSummary = statelessMode
+      ? { objectCount: 0, totalBytes: 0 }
+      : await this.localStorage.listVaultSummary();
+
     let activeSummary = localSummary;
-    if (this.storage.backend === 's3') {
+    if (this.storage.backend !== 'local') {
       try {
         activeSummary = await this.storage.listVaultSummary();
       } catch {
@@ -2066,28 +2256,47 @@ class VaultStore {
       }
     }
 
-    const envCfg = (() => {
+    const envS3 = (() => {
       try {
         return readEnvS3Config();
       } catch {
         return null;
       }
     })();
-    const dbCfg = this.storageConfig.s3;
-    const secretStatus = this.getS3SecretStatus();
+    const dbS3 = this.storageConfig.s3;
+    const s3Secret = this.getS3SecretStatus();
 
-    const s3Endpoint = dbCfg?.endpoint ?? envCfg?.endpoint ?? '';
-    const s3Region = dbCfg?.region ?? envCfg?.region ?? 'eu-central-1';
-    const s3Bucket = dbCfg?.bucket ?? envCfg?.bucket ?? '';
-    const s3Prefix = dbCfg?.prefix ?? envCfg?.prefix ?? '';
-    const s3AccessKeyId = dbCfg?.accessKeyId ?? envCfg?.accessKeyId ?? '';
-    const s3ForcePathStyle = dbCfg?.forcePathStyle ?? envCfg?.forcePathStyle ?? true;
-    const s3EncryptObjects = dbCfg?.encryptObjects ?? envCfg?.encryptObjects ?? false;
-    const s3ObfuscateKeys = dbCfg?.obfuscateKeys ?? envCfg?.obfuscateKeys ?? false;
-    const s3Configured = Boolean(s3Bucket && s3AccessKeyId && secretStatus.configured);
+    const s3Endpoint = dbS3?.endpoint ?? envS3?.endpoint ?? '';
+    const s3Region = dbS3?.region ?? envS3?.region ?? 'eu-central-1';
+    const s3Bucket = dbS3?.bucket ?? envS3?.bucket ?? '';
+    const s3Prefix = dbS3?.prefix ?? envS3?.prefix ?? '';
+    const s3AccessKeyId = dbS3?.accessKeyId ?? envS3?.accessKeyId ?? '';
+    const s3ForcePathStyle = dbS3?.forcePathStyle ?? envS3?.forcePathStyle ?? true;
+    const s3EncryptObjects = dbS3?.encryptObjects ?? envS3?.encryptObjects ?? false;
+    const s3ObfuscateKeys = dbS3?.obfuscateKeys ?? envS3?.obfuscateKeys ?? false;
+    const s3Configured = Boolean(s3Bucket && s3AccessKeyId && s3Secret.configured);
+
+    const envWebDav = (() => {
+      try {
+        return readEnvWebDavStorageConfig();
+      } catch {
+        return null;
+      }
+    })();
+    const dbWebDav = this.storageConfig.webdav;
+    const webdavSecret = this.getWebDavPasswordStatus();
+
+    const webdavUrl = dbWebDav?.url ?? envWebDav?.url ?? '';
+    const webdavUsername = dbWebDav?.username ?? envWebDav?.username ?? '';
+    const webdavPrefix = dbWebDav?.prefix ?? envWebDav?.prefix ?? '';
+    const webdavEncryptObjects = dbWebDav?.encryptObjects ?? envWebDav?.encryptObjects ?? false;
+    const webdavObfuscateKeys = dbWebDav?.obfuscateKeys ?? envWebDav?.obfuscateKeys ?? false;
+    const webdavConfigured = Boolean(webdavUrl && webdavUsername && webdavSecret.configured);
 
     return {
       activeBackend: this.storage.backend,
+      dbEngine: this.getDb().engine,
+      statelessMode,
       localVaultsDir: path.relative(process.cwd(), VAULTS_DIR) || VAULTS_DIR,
       localObjectCount: localSummary.objectCount,
       localTotalBytes: localSummary.totalBytes,
@@ -2102,10 +2311,20 @@ class VaultStore {
       s3ForcePathStyle,
       s3EncryptObjects,
       s3ObfuscateKeys,
-      s3SecretConfigured: secretStatus.configured,
-      s3SecretSource: secretStatus.source,
-      s3SecretStoredInDb: secretStatus.storedInDb,
-      s3SecretDecryptable: secretStatus.decryptable,
+      s3SecretConfigured: s3Secret.configured,
+      s3SecretSource: s3Secret.source,
+      s3SecretStoredInDb: s3Secret.storedInDb,
+      s3SecretDecryptable: s3Secret.decryptable,
+      webdavConfigured,
+      webdavUrl,
+      webdavUsername,
+      webdavPrefix,
+      webdavEncryptObjects,
+      webdavObfuscateKeys,
+      webdavPasswordConfigured: webdavSecret.configured,
+      webdavPasswordSource: webdavSecret.source,
+      webdavPasswordStoredInDb: webdavSecret.storedInDb,
+      webdavPasswordDecryptable: webdavSecret.decryptable,
       persistenceConfigured: hasPersistentEncryptionKey(),
       s3FallbackWarning: this.s3FallbackWarning,
       migrations: [...this.storageMigrations],
@@ -2115,12 +2334,24 @@ class VaultStore {
   async testStorageConnection(input: {
     backend: StorageBackendType;
     s3?: Partial<S3ConfigInput>;
+    webdav?: Partial<WebDavStorageConfigInput>;
   }): Promise<StorageTestResult> {
     if (input.backend === 'local') {
       const probe = await this.localStorage.testConnection();
       return {
         ok: true,
         backend: 'local',
+        ...probe,
+      };
+    }
+
+    if (input.backend === 'webdav') {
+      const cfg = this.resolveWebDavConfigInput(input.webdav, { requireSecret: true });
+      const adapter = new WebDavVaultStorageAdapter(cfg);
+      const probe = await adapter.testConnection();
+      return {
+        ok: true,
+        backend: 'webdav',
         ...probe,
       };
     }
@@ -2138,23 +2369,26 @@ class VaultStore {
   async updateStorageConfig(input: {
     activeBackend?: StorageBackendType;
     s3?: Partial<S3ConfigInput>;
+    webdav?: Partial<WebDavStorageConfigInput>;
     clearSecretAccessKey?: boolean;
+    clearWebdavPassword?: boolean;
   }): Promise<StorageStatusDto> {
     const nextBackend: StorageBackendType =
-      input.activeBackend === 's3' || input.activeBackend === 'local'
+      input.activeBackend === 's3' || input.activeBackend === 'webdav' || input.activeBackend === 'local'
         ? input.activeBackend
         : this.storage.backend;
 
+    // --- S3 config ---
     const existingS3 = this.storageConfig.s3;
-    let nextSecretEnc = existingS3?.secretAccessKeyEnc;
+    let nextS3SecretEnc = existingS3?.secretAccessKeyEnc;
     if (input.clearSecretAccessKey) {
-      nextSecretEnc = undefined;
+      nextS3SecretEnc = undefined;
     } else if (typeof input.s3?.secretAccessKey === 'string' && input.s3.secretAccessKey.trim().length > 0) {
       const rawSecret = input.s3.secretAccessKey.trim();
       if (rawSecret.length < 6 || rawSecret.length > 256) {
         throw new Error('S3 Secret Access Key muss zwischen 6 und 256 Zeichen lang sein');
       }
-      nextSecretEnc = encryptSecret(rawSecret);
+      nextS3SecretEnc = encryptSecret(rawSecret);
     }
 
     let nextS3Persisted = existingS3;
@@ -2163,7 +2397,6 @@ class VaultStore {
     if (input.s3 || nextBackend === 's3') {
       const cfg = this.resolveS3ConfigInput(input.s3, { requireSecret: nextBackend === 's3' });
 
-      // Prevent silent format/location change while S3 is already active with existing vaults
       if (
         this.storage instanceof S3VaultStorageAdapter &&
         nextBackend === 's3' &&
@@ -2184,7 +2417,7 @@ class VaultStore {
         bucket: cfg.bucket,
         prefix: cfg.prefix,
         accessKeyId: cfg.accessKeyId,
-        ...(nextSecretEnc ? { secretAccessKeyEnc: nextSecretEnc } : {}),
+        ...(nextS3SecretEnc ? { secretAccessKeyEnc: nextS3SecretEnc } : {}),
         forcePathStyle: cfg.forcePathStyle,
         encryptObjects: cfg.encryptObjects,
         obfuscateKeys: cfg.obfuscateKeys,
@@ -2196,10 +2429,61 @@ class VaultStore {
       }
     }
 
+    // --- WebDAV storage config ---
+    const existingWebDav = this.storageConfig.webdav;
+    let nextWebDavPasswordEnc = existingWebDav?.passwordEnc;
+    if (input.clearWebdavPassword) {
+      nextWebDavPasswordEnc = undefined;
+    } else if (typeof input.webdav?.password === 'string' && input.webdav.password.length > 0) {
+      if (input.webdav.password.length > 256) {
+        throw new Error('WebDAV-Passwort darf maximal 256 Zeichen lang sein');
+      }
+      nextWebDavPasswordEnc = encryptSecret(input.webdav.password);
+    }
+
+    let nextWebDavPersisted = existingWebDav;
+    let verifiedWebDavAdapter: WebDavVaultStorageAdapter | null = null;
+
+    if (input.webdav || nextBackend === 'webdav') {
+      const cfg = this.resolveWebDavConfigInput(input.webdav, { requireSecret: nextBackend === 'webdav' });
+
+      if (
+        this.storage instanceof WebDavVaultStorageAdapter &&
+        nextBackend === 'webdav' &&
+        this.users.size > 0 &&
+        (cfg.encryptObjects !== this.storage.config.encryptObjects ||
+          cfg.obfuscateKeys !== this.storage.config.obfuscateKeys ||
+          cfg.url !== this.storage.config.url ||
+          cfg.prefix !== this.storage.config.prefix)
+      ) {
+        throw new Error(
+          'Änderungen an WebDAV-Verschlüsselung, Dateinamen-Verschleierung, URL oder Präfix bei aktivem WebDAV-Speicher erfordern „Live-Migration starten & umschalten“, damit alle bestehenden Tresore sauber umgewandelt werden.'
+        );
+      }
+
+      nextWebDavPersisted = {
+        url: cfg.url,
+        username: cfg.username,
+        ...(nextWebDavPasswordEnc ? { passwordEnc: nextWebDavPasswordEnc } : {}),
+        prefix: cfg.prefix,
+        encryptObjects: cfg.encryptObjects,
+        obfuscateKeys: cfg.obfuscateKeys,
+      };
+
+      if (nextBackend === 'webdav') {
+        verifiedWebDavAdapter = new WebDavVaultStorageAdapter(cfg);
+        await verifiedWebDavAdapter.testConnection();
+      }
+    }
+
     // Prevent switching directly to a backend that is missing existing users' KDBX vaults
     if (nextBackend !== this.storage.backend && this.users.size > 0) {
       const targetAdapter: VaultStorageAdapter =
-        nextBackend === 's3' && verifiedS3Adapter ? verifiedS3Adapter : this.localStorage;
+        nextBackend === 's3' && verifiedS3Adapter
+          ? verifiedS3Adapter
+          : nextBackend === 'webdav' && verifiedWebDavAdapter
+            ? verifiedWebDavAdapter
+            : this.localStorage;
       let missingCount = 0;
       for (const user of this.users.values()) {
         if (!(await targetAdapter.vaultExists(user.id))) {
@@ -2216,13 +2500,18 @@ class VaultStore {
     this.storageConfig = {
       activeBackend: nextBackend,
       ...(nextS3Persisted ? { s3: nextS3Persisted } : {}),
+      ...(nextWebDavPersisted ? { webdav: nextWebDavPersisted } : {}),
       updatedAt: new Date().toISOString(),
     };
 
     if (nextBackend === 's3' && verifiedS3Adapter) {
       this.storage = verifiedS3Adapter;
       this.s3FallbackWarning = null;
+    } else if (nextBackend === 'webdav' && verifiedWebDavAdapter) {
+      this.storage = verifiedWebDavAdapter;
+      this.s3FallbackWarning = null;
     } else if (nextBackend === 'local') {
+      await this.localStorage.ensureDirectories();
       this.storage = this.localStorage;
       this.s3FallbackWarning = null;
     }
@@ -2234,6 +2523,7 @@ class VaultStore {
   async migrateStorage(input: {
     targetBackend: StorageBackendType;
     s3?: Partial<S3ConfigInput>;
+    webdav?: Partial<WebDavStorageConfigInput>;
     switchActive?: boolean;
     deleteSource?: boolean;
   }): Promise<{ report: StorageMigrationReport; status: StorageStatusDto }> {
@@ -2246,7 +2536,9 @@ class VaultStore {
       const source = this.storage;
       let target: VaultStorageAdapter;
       let nextS3Cfg: S3ConfigInput | null = null;
-      let nextSecretEnc = this.storageConfig.s3?.secretAccessKeyEnc;
+      let nextWebDavCfg: WebDavStorageConfigInput | null = null;
+      let nextS3SecretEnc = this.storageConfig.s3?.secretAccessKeyEnc;
+      let nextWebDavPasswordEnc = this.storageConfig.webdav?.passwordEnc;
 
       if (input.targetBackend === 's3') {
         nextS3Cfg = this.resolveS3ConfigInput(input.s3, { requireSecret: true });
@@ -2271,13 +2563,41 @@ class VaultStore {
           source.config.obfuscateKeys === nextS3Cfg.obfuscateKeys
         ) {
           throw new Error(
-            'Eine In-Place-Umstellung der S3-Verschlüsselung im selben Bucket/Pfad erfordert das direkte Umschalten („Nach erfolgreicher Prüfung sofort auf Zielspeicher umschalten“).'
+            'Eine In-Place-Umstellung der S3-Verschlüsselung im selben Bucket/Pfad erfordert das direkte Umschalten („Nach bestandener SHA-256-Prüfung sofort auf den Zielspeicher umschalten“).'
           );
         }
         if (typeof input.s3?.secretAccessKey === 'string' && input.s3.secretAccessKey.trim().length > 0) {
-          nextSecretEnc = encryptSecret(input.s3.secretAccessKey.trim());
+          nextS3SecretEnc = encryptSecret(input.s3.secretAccessKey.trim());
         }
         target = new S3VaultStorageAdapter(nextS3Cfg);
+      } else if (input.targetBackend === 'webdav') {
+        nextWebDavCfg = this.resolveWebDavConfigInput(input.webdav, { requireSecret: true });
+        if (
+          source instanceof WebDavVaultStorageAdapter &&
+          source.config.url === nextWebDavCfg.url &&
+          source.config.prefix === nextWebDavCfg.prefix &&
+          source.config.encryptObjects === nextWebDavCfg.encryptObjects &&
+          source.config.obfuscateKeys === nextWebDavCfg.obfuscateKeys
+        ) {
+          throw new Error(
+            'Quell- und Ziel-WebDAV-Konfiguration (URL, Präfix, Verschlüsselung & Verschleierung) sind identisch'
+          );
+        }
+        if (
+          source instanceof WebDavVaultStorageAdapter &&
+          input.switchActive === false &&
+          source.config.url === nextWebDavCfg.url &&
+          source.config.prefix === nextWebDavCfg.prefix &&
+          source.config.obfuscateKeys === nextWebDavCfg.obfuscateKeys
+        ) {
+          throw new Error(
+            'Eine In-Place-Umstellung der WebDAV-Verschlüsselung im selben Pfad erfordert das direkte Umschalten („Nach bestandener SHA-256-Prüfung sofort auf den Zielspeicher umschalten“).'
+          );
+        }
+        if (typeof input.webdav?.password === 'string' && input.webdav.password.length > 0) {
+          nextWebDavPasswordEnc = encryptSecret(input.webdav.password);
+        }
+        target = new WebDavVaultStorageAdapter(nextWebDavCfg);
       } else {
         if (source.backend === 'local') {
           throw new Error('Lokales Dateisystem ist bereits als aktiver Tresor-Speicher ausgewählt');
@@ -2302,12 +2622,23 @@ class VaultStore {
             bucket: nextS3Cfg.bucket,
             prefix: nextS3Cfg.prefix,
             accessKeyId: nextS3Cfg.accessKeyId,
-            ...(nextSecretEnc ? { secretAccessKeyEnc: nextSecretEnc } : {}),
+            ...(nextS3SecretEnc ? { secretAccessKeyEnc: nextS3SecretEnc } : {}),
             forcePathStyle: nextS3Cfg.forcePathStyle,
             encryptObjects: nextS3Cfg.encryptObjects,
             obfuscateKeys: nextS3Cfg.obfuscateKeys,
           }
         : this.storageConfig.s3;
+
+      const nextWebDavPersisted = nextWebDavCfg
+        ? {
+            url: nextWebDavCfg.url,
+            username: nextWebDavCfg.username,
+            ...(nextWebDavPasswordEnc ? { passwordEnc: nextWebDavPasswordEnc } : {}),
+            prefix: nextWebDavCfg.prefix,
+            encryptObjects: nextWebDavCfg.encryptObjects,
+            obfuscateKeys: nextWebDavCfg.obfuscateKeys,
+          }
+        : this.storageConfig.webdav;
 
       if (shouldSwitch) {
         this.storage = target;
@@ -2315,20 +2646,22 @@ class VaultStore {
         this.storageConfig = {
           activeBackend: target.backend,
           ...(nextS3Persisted ? { s3: nextS3Persisted } : {}),
+          ...(nextWebDavPersisted ? { webdav: nextWebDavPersisted } : {}),
           updatedAt: report.migratedAt,
         };
-      } else if (nextS3Persisted && this.storage.backend !== 's3') {
-        // Only persist standby S3 config when still on local storage; never desync an active S3 backend
+      } else {
+        // Persist standby remote credentials only if not overriding the active remote backend
         this.storageConfig = {
           ...this.storageConfig,
-          s3: nextS3Persisted,
+          ...(nextS3Persisted && this.storage.backend !== 's3' ? { s3: nextS3Persisted } : {}),
+          ...(nextWebDavPersisted && this.storage.backend !== 'webdav' ? { webdav: nextWebDavPersisted } : {}),
           updatedAt: report.migratedAt,
         };
       }
 
       const modeNotes: string[] = [];
-      if (nextS3Cfg?.encryptObjects) modeNotes.push('AES-256-GCM');
-      if (nextS3Cfg?.obfuscateKeys) modeNotes.push('verschleierte IDs');
+      if (nextS3Cfg?.encryptObjects || nextWebDavCfg?.encryptObjects) modeNotes.push('AES-256-GCM');
+      if (nextS3Cfg?.obfuscateKeys || nextWebDavCfg?.obfuscateKeys) modeNotes.push('verschleierte IDs');
       const modeSuffix = modeNotes.length > 0 ? ` [${modeNotes.join(', ')}]` : '';
 
       const logEntry: StorageMigrationLogEntry = {

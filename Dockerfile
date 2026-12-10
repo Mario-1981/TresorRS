@@ -86,10 +86,13 @@ ENV NODE_ENV=production \
     PUID=1000 \
     PGID=1000 \
     TZ=UTC \
+    DB_TYPE=sqlite \
+    STORAGE_TYPE=local \
     DATA_DIR=/app/data \
     SQLITE_PATH=/app/data/tresor.db
 
-VOLUME ["/app/data"]
+# Hinweis: Kein festes VOLUME ["/app/data"], damit zustandslose Deployments
+# (DB_TYPE=mariadb + STORAGE_TYPE=s3|webdav) ohne anonyme Docker-Volumes laufen.
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

@@ -131,6 +131,8 @@ export function SetupWizard({ status, darkMode, onToggleDark, onCompleted }: Set
     autoPasswordLength: 32,
     webdavEnabled: true,
     webdavRequireAppToken: false,
+    sessionTimeoutMinutes: 480,
+    slidingSessionRenewal: true,
   });
 
   // Step 3: Initial Groups & Seed Data

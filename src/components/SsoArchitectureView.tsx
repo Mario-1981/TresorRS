@@ -288,26 +288,76 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
             </label>
           </div>
 
-          <div className="space-y-3 pt-2">
-            <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={policy.webdavEnabled}
-                onChange={(e) => setPolicy({ ...policy, webdavEnabled: e.target.checked })}
-                className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-700"
-              />
-              <span>WebDAV-Freigabe für KeePass-Clients aktivieren</span>
-            </label>
-            <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={!policy.webdavEnabled}
-                checked={policy.webdavRequireAppToken}
-                onChange={(e) => setPolicy({ ...policy, webdavRequireAppToken: e.target.checked })}
-                className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-700 disabled:opacity-50"
-              />
-              <span>Für WebDAV ausschließlich dedizierte App-Tokens erlauben (strikter Modus)</span>
-            </label>
+          <div className="space-y-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="grid sm:grid-cols-2 gap-4 items-start pt-2">
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Web-Sitzungsdauer (Inaktivitäts-Timeout)
+                </span>
+                <select
+                  value={policy.sessionTimeoutMinutes ?? 480}
+                  onChange={(e) =>
+                    setPolicy({
+                      ...policy,
+                      sessionTimeoutMinutes: Number(e.target.value),
+                    })
+                  }
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                >
+                  <option value={60}>60 Minuten</option>
+                  <option value={120}>2 Stunden</option>
+                  <option value={240}>4 Stunden</option>
+                  <option value={480}>8 Stunden (Standard)</option>
+                  <option value={1440}>24 Stunden</option>
+                  <option value={10080}>7 Tage</option>
+                  <option value={43200}>30 Tage</option>
+                </select>
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                  Gilt für SSO- und lokale Web-Anmeldungen und bleibt auch nach Seiten-Reloads sowie Server-Neustarts erhalten.
+                </span>
+              </label>
+
+              <div className="space-y-3 sm:pt-5">
+                <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={policy.slidingSessionRenewal !== false}
+                    onChange={(e) => setPolicy({ ...policy, slidingSessionRenewal: e.target.checked })}
+                    className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-700"
+                  />
+                  <span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      Sitzung bei Aktivität automatisch verlängern
+                    </span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Solange TresorRS genutzt wird, läuft die Sitzung nicht ab (Sliding Session).
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={policy.webdavEnabled}
+                  onChange={(e) => setPolicy({ ...policy, webdavEnabled: e.target.checked })}
+                  className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-700"
+                />
+                <span>WebDAV-Freigabe für KeePass-Clients aktivieren</span>
+              </label>
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!policy.webdavEnabled}
+                  checked={policy.webdavRequireAppToken}
+                  onChange={(e) => setPolicy({ ...policy, webdavRequireAppToken: e.target.checked })}
+                  className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-700 disabled:opacity-50"
+                />
+                <span>Für WebDAV ausschließlich dedizierte App-Tokens erlauben (strikter Modus)</span>
+              </label>
+            </div>
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex justify-end">

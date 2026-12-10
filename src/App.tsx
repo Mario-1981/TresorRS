@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -21,7 +21,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { api, setAuthToken } from './api';
+import { api, setAuthToken, setUnauthorizedHandler } from './api';
 import { getFolderAncestorIds, getFolderSubtreeIds } from './utils/folders';
 import { AuthView } from './components/AuthView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
@@ -71,6 +71,8 @@ export default function App() {
   const [collapsedFolderIds, setCollapsedFolderIds] = useState<Set<string>>(() => new Set());
   const [ssoAuthError, setSsoAuthError] = useState<string | null>(null);
   const [exchangingSso, setExchangingSso] = useState(false);
+  const [restoringSession, setRestoringSession] = useState(true);
+  const lastKeepaliveAtRef = useRef<number>(Date.now());
 
   const toggleFolderCollapse = useCallback((folderId: string) => {
     setCollapsedFolderIds((prev) => {
@@ -109,6 +111,35 @@ export default function App() {
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
+
+  // Restore active session from HttpOnly cookie on initial load / page reload / PWA resume
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('sso_code')) {
+      setRestoringSession(false);
+      return;
+    }
+    let cancelled = false;
+    api
+      .restoreSession()
+      .then((me) => {
+        if (!cancelled) {
+          lastKeepaliveAtRef.current = Date.now();
+          setCurrentUser(me.user);
+        }
+      })
+      .catch(() => {
+        // No active session cookie — stay on login view
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setRestoringSession(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -183,10 +214,62 @@ export default function App() {
 
   useEffect(() => {
     if (currentUser) {
+      lastKeepaliveAtRef.current = Date.now();
       void loadVault();
       void loadOutgoingShares();
     }
   }, [currentUser?.id, loadVault, loadOutgoingShares]);
+
+  // Cleanly handle genuine server-side 401 session expiry without logging out on transient network errors
+  useEffect(() => {
+    if (!currentUser) {
+      setUnauthorizedHandler(null);
+      return;
+    }
+    setUnauthorizedHandler(() => {
+      setAuthToken(null);
+      setCurrentUser(null);
+      setVault(null);
+      setOutgoingShares([]);
+      setBannerNotice(null);
+      setPasswordPolicyWarning(false);
+      setChangePasswordOpen(false);
+      setSsoAuthError('Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [currentUser]);
+
+  // Keep active session sliding while the app is open or returned to the foreground
+  useEffect(() => {
+    if (!currentUser) return;
+
+    const pingSession = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastKeepaliveAtRef.current < 2 * 60 * 1000) return;
+      lastKeepaliveAtRef.current = now;
+      api
+        .getMe()
+        .then((me) => {
+          setCurrentUser(me.user);
+        })
+        .catch(() => {
+          // Transient offline/network errors never log the user out; real 401 is handled via unauthorizedHandler
+        });
+    };
+
+    const intervalId = window.setInterval(pingSession, 4 * 60 * 1000);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        pingSession();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [currentUser?.id]);
 
   const handleAuthenticated = (user: PublicUser, notice?: string, passwordPolicyCompliant?: boolean) => {
     setCurrentUser(user);
@@ -253,11 +336,15 @@ export default function App() {
     );
   }
 
-  if (!authStatus || exchangingSso) {
+  if (!authStatus || exchangingSso || restoringSession) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center">
         <span className="text-xs text-slate-500 dark:text-slate-400">
-          {exchangingSso ? 'OpenID-Connect-Anmeldung wird abgeschlossen…' : 'TresorRS wird initialisiert…'}
+          {exchangingSso
+            ? 'OpenID-Connect-Anmeldung wird abgeschlossen…'
+            : restoringSession
+              ? 'Sitzung wird geprüft…'
+              : 'TresorRS wird initialisiert…'}
         </span>
       </div>
     );

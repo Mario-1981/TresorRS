@@ -6,6 +6,16 @@ PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
 TZ="${TZ:-UTC}"
 DATA_PATH="${DATA_DIR:-/app/data}"
+DB_TYPE_LOWER="$(printf '%s' "${DB_TYPE:-sqlite}" | tr '[:upper:]' '[:lower:]')"
+STORAGE_TYPE_LOWER="$(printf '%s' "${STORAGE_TYPE:-local}" | tr '[:upper:]' '[:lower:]')"
+
+# Zustandsloser Modus: MariaDB + Remote-Webstorage (S3 oder WebDAV) benötigt keinen lokalen Speicher im Container
+STATELESS_MODE=0
+if [ "$DB_TYPE_LOWER" = "mariadb" ] || [ "$DB_TYPE_LOWER" = "mysql" ]; then
+  if [ "$STORAGE_TYPE_LOWER" = "s3" ] || [ "$STORAGE_TYPE_LOWER" = "webdav" ]; then
+    STATELESS_MODE=1
+  fi
+fi
 
 # Validierung: PUID und PGID müssen numerisch sein
 case "$PUID" in
@@ -48,15 +58,22 @@ export HOME="/app"
 
 # Falls der Container bereits als Non-Root gestartet wurde (z. B. --user oder Kubernetes runAsNonRoot)
 if [ "$(id -u)" -ne 0 ]; then
-  mkdir -p "${DATA_PATH}/vaults" "${DATA_PATH}/webdav-staging"
+  if [ "$STATELESS_MODE" -eq 0 ]; then
+    mkdir -p "${DATA_PATH}/vaults" "${DATA_PATH}/webdav-staging"
+  else
+    echo "TresorRS startet zustandslos (DB_TYPE=${DB_TYPE_LOWER}, STORAGE_TYPE=${STORAGE_TYPE_LOWER}, kein lokaler Speicher)"
+  fi
   exec "$@"
 fi
 
-# Datenverzeichnisse anlegen und Eigentümer auf PUID:PGID setzen
-mkdir -p "${DATA_PATH}/vaults" "${DATA_PATH}/webdav-staging"
-chown -R "${PUID}:${PGID}" "${DATA_PATH}"
-
-echo "TresorRS startet mit PUID=${PUID}, PGID=${PGID}, TZ=${TZ}, DATA_DIR=${DATA_PATH}"
+if [ "$STATELESS_MODE" -eq 0 ]; then
+  # Lokale Datenverzeichnisse nur anlegen, wenn SQLite oder lokaler Dateispeicher aktiv ist
+  mkdir -p "${DATA_PATH}/vaults" "${DATA_PATH}/webdav-staging"
+  chown -R "${PUID}:${PGID}" "${DATA_PATH}"
+  echo "TresorRS startet mit PUID=${PUID}, PGID=${PGID}, TZ=${TZ}, DB_TYPE=${DB_TYPE_LOWER}, STORAGE_TYPE=${STORAGE_TYPE_LOWER}, DATA_DIR=${DATA_PATH}"
+else
+  echo "TresorRS startet zustandslos mit PUID=${PUID}, PGID=${PGID}, TZ=${TZ}, DB_TYPE=${DB_TYPE_LOWER}, STORAGE_TYPE=${STORAGE_TYPE_LOWER} (kein lokaler Speicher erforderlich)"
+fi
 
 # Privilegien sauber auf PUID:PGID abgeben (exec erhält PID-Weiterleitung für tini/SIGTERM)
 exec su-exec "${PUID}:${PGID}" "$@"

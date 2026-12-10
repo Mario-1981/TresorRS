@@ -74,10 +74,12 @@ import {
 } from './types.ts';
 
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB max per attachment
+const SESSION_COOKIE_NAME = 'tresor_session';
 
 interface AuthedRequest extends Request {
   authUser?: UserRecord;
   authToken?: string;
+  authSessionExpiresAt?: number;
 }
 
 function getBearerToken(req: Request): string | null {
@@ -89,20 +91,132 @@ function getBearerToken(req: Request): string | null {
   return token || null;
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const token = getBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Nicht angemeldet' });
-    return;
+function parseCookies(req: Request): Record<string, string> {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return {};
+  const result: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
   }
-  const found = store.getSession(token);
-  if (!found) {
-    res.status(401).json({ error: 'Sitzung abgelaufen oder ungültig' });
-    return;
+  return result;
+}
+
+function isSecureRequest(req: Request): boolean {
+  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim().toLowerCase();
+  if (proto === 'https' || req.secure) return true;
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl && envUrl.startsWith('https://') && !envUrl.includes('MY_APP_URL')) {
+    return true;
   }
-  req.authUser = found.user;
-  req.authToken = token;
-  next();
+  return false;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string, expiresAt: number): void {
+  const maxAgeSec = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'Max-Age=0', 'HttpOnly'];
+  if (isSecureRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function verifyCookieCsrf(req: Request): boolean {
+  const xrw = String(req.headers['x-requested-with'] || '').trim();
+  if (xrw !== 'TresorRS' && xrw !== 'XMLHttpRequest') {
+    return false;
+  }
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const allowedHosts = new Set<string>();
+      const forwardedHost = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim().toLowerCase();
+      if (forwardedHost) allowedHosts.add(forwardedHost);
+      const reqHost = req.get('host')?.trim().toLowerCase();
+      if (reqHost) allowedHosts.add(reqHost);
+      const envUrl = process.env.APP_URL?.trim();
+      if (envUrl && (envUrl.startsWith('https://') || envUrl.startsWith('http://')) && !envUrl.includes('MY_APP_URL')) {
+        try {
+          allowedHosts.add(new URL(envUrl).host.toLowerCase());
+        } catch {
+          // ignore malformed APP_URL
+        }
+      }
+      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const bearer = getBearerToken(req);
+    const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME] || null;
+    const token = bearer || cookieToken;
+    const authViaCookie = !bearer && Boolean(cookieToken);
+
+    if (!token) {
+      res.status(401).json({ error: 'Nicht angemeldet' });
+      return;
+    }
+
+    if (authViaCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+      if (!verifyCookieCsrf(req)) {
+        res.status(403).json({ error: 'Ungültige Anfrageherkunft (CSRF-Schutz)' });
+        return;
+      }
+    }
+
+    const found = await store.getSession(token);
+    if (!found) {
+      if (authViaCookie) {
+        clearSessionCookie(req, res);
+      }
+      res.status(401).json({ error: 'Sitzung abgelaufen oder ungültig' });
+      return;
+    }
+
+    if (found.renewed) {
+      setSessionCookie(req, res, token, found.session.expiresAt);
+    }
+
+    req.authUser = found.user;
+    req.authToken = token;
+    req.authSessionExpiresAt = found.session.expiresAt;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -347,8 +461,9 @@ export function createApiRouter(): express.Router {
         ssoConfig: ssoConfig && typeof ssoConfig === 'object' ? ssoConfig : undefined,
       });
 
-      const session = store.createSession(admin.id, 'local');
+      const session = await store.createSession(admin.id, 'local');
       const baseUrl = getPublicBaseUrl(req);
+      setSessionCookie(req, res, session.token, session.expiresAt);
       res.setHeader('Cache-Control', 'no-store');
       res.status(201).json({
         token: session.token,
@@ -367,7 +482,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/auth/login', (req: Request, res: Response) => {
+  router.post('/auth/login', async (req: Request, res: Response) => {
     if (store.needsBootstrap()) {
       res.status(409).json({ error: 'Bitte zuerst das Administrator-Konto einrichten' });
       return;
@@ -382,8 +497,9 @@ export function createApiRouter(): express.Router {
       res.status(401).json({ error: 'Anmeldedaten ungültig oder Konto gesperrt' });
       return;
     }
-    const session = store.createSession(user.id, 'local');
+    const session = await store.createSession(user.id, 'local');
     const policyEval = evaluateLoginPasswordPolicy(password);
+    setSessionCookie(req, res, session.token, session.expiresAt);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       token: session.token,
@@ -407,10 +523,19 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/auth/logout', requireAuth, (req: AuthedRequest, res: Response) => {
-    if (req.authToken) {
-      store.revokeSession(req.authToken);
+  router.post('/auth/logout', async (req: Request, res: Response) => {
+    const bearer = getBearerToken(req);
+    const cookieToken = parseCookies(req)[SESSION_COOKIE_NAME] || null;
+    if (!bearer && cookieToken && !verifyCookieCsrf(req)) {
+      res.status(403).json({ error: 'Ungültige Anfrageherkunft (CSRF-Schutz)' });
+      return;
     }
+    const token = bearer || cookieToken;
+    if (token) {
+      await store.revokeSession(token);
+    }
+    clearSessionCookie(req, res);
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true });
   });
 
@@ -420,9 +545,11 @@ export function createApiRouter(): express.Router {
       .listGroups()
       .filter((g) => user.groupIds.includes(g.id))
       .map((g) => store.toPublicGroup(g));
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       user: store.toPublicUser(user),
       groups: userGroups,
+      sessionExpiresAt: req.authSessionExpiresAt ?? null,
     });
   });
 
@@ -513,7 +640,8 @@ export function createApiRouter(): express.Router {
         groups: identity.groups,
       });
 
-      const session = store.createSession(user.id, 'sso');
+      const session = await store.createSession(user.id, 'sso');
+      setSessionCookie(req, res, session.token, session.expiresAt);
       const exchangeCode = createSsoExchangeCode(session.token, user.id, provisioned);
 
       res.status(200).send(renderOidcCallbackHtml({ ok: true, exchangeCode }));
@@ -523,7 +651,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/sso/oidc/exchange', (req: Request, res: Response) => {
+  router.post('/sso/oidc/exchange', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
     if (!code) {
@@ -535,11 +663,12 @@ export function createApiRouter(): express.Router {
       res.status(401).json({ error: 'SSO-Anmeldecode ist ungültig oder abgelaufen. Bitte erneut anmelden.' });
       return;
     }
-    const found = store.getSession(consumed.token);
+    const found = await store.getSession(consumed.token);
     if (!found) {
       res.status(401).json({ error: 'SSO-Sitzung abgelaufen' });
       return;
     }
+    setSessionCookie(req, res, consumed.token, found.session.expiresAt);
     res.json({
       token: consumed.token,
       user: store.toPublicUser(found.user),
@@ -2115,7 +2244,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  // --- Database Engine Management & Live SQLite <-> MariaDB Migration (Admin) ---
+  // --- Database Status, Env-Configured DB Sync & Offline SQL Export (Admin) ---
   router.get('/database/status', requireAuth, requireAdmin, async (_req: AuthedRequest, res: Response) => {
     try {
       const status = await store.getDatabaseStatus();
@@ -2129,16 +2258,18 @@ export function createApiRouter(): express.Router {
   router.post('/database/test', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
     try {
       const body = req.body ?? {};
+      if (body.mariadb !== undefined || body.sqlitePath !== undefined) {
+        res.status(400).json({
+          error: 'Datenbank-Verbindungsdaten werden ausschließlich über Server-Umgebungsvariablen (DB_TYPE, MARIADB_*, SQLITE_PATH) konfiguriert.',
+        });
+        return;
+      }
       const engine = body.engine === 'mariadb' ? 'mariadb' : body.engine === 'sqlite' ? 'sqlite' : null;
       if (!engine) {
         res.status(400).json({ error: 'Ungültiger Datenbanktyp (erwartet: sqlite oder mariadb)' });
         return;
       }
-      const result = await store.testDatabaseConnection({
-        engine,
-        mariadb: body.mariadb && typeof body.mariadb === 'object' ? body.mariadb : undefined,
-        sqlitePath: typeof body.sqlitePath === 'string' ? body.sqlitePath : undefined,
-      });
+      const result = await store.testDatabaseConnection({ engine });
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
@@ -2150,22 +2281,23 @@ export function createApiRouter(): express.Router {
   router.post('/database/migrate', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
     try {
       const body = req.body ?? {};
+      if (body.mariadb !== undefined || body.sqlitePath !== undefined) {
+        res.status(400).json({
+          error: 'Datenbank-Verbindungsdaten werden ausschließlich über Server-Umgebungsvariablen (DB_TYPE, MARIADB_*, SQLITE_PATH) konfiguriert.',
+        });
+        return;
+      }
       const targetEngine =
         body.targetEngine === 'mariadb' ? 'mariadb' : body.targetEngine === 'sqlite' ? 'sqlite' : null;
       if (!targetEngine) {
         res.status(400).json({ error: 'Ungültiger Ziel-Datenbanktyp (erwartet: sqlite oder mariadb)' });
         return;
       }
-      const result = await store.migrateDatabase({
-        targetEngine,
-        mariadb: body.mariadb && typeof body.mariadb === 'object' ? body.mariadb : undefined,
-        sqlitePath: typeof body.sqlitePath === 'string' ? body.sqlitePath : undefined,
-        switchActive: body.switchActive !== false,
-      });
+      const result = await store.migrateDatabase({ targetEngine });
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Datenbank-Migration fehlgeschlagen' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Datenbank-Synchronisation fehlgeschlagen' });
     }
   });
 
@@ -2183,7 +2315,12 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  // --- Vault & WebDAV Object Storage (Local Filesystem <-> S3-Compatible Storage, Admin) ---
+  // --- Vault & WebDAV Object Storage (Local Filesystem <-> S3 <-> External WebDAV, Admin) ---
+  const parseStorageBackend = (val: unknown): 'local' | 's3' | 'webdav' | null => {
+    if (val === 'local' || val === 's3' || val === 'webdav') return val;
+    return null;
+  };
+
   router.get('/storage/status', requireAuth, requireAdmin, async (_req: AuthedRequest, res: Response) => {
     try {
       const status = await store.getStorageStatus();
@@ -2199,14 +2336,15 @@ export function createApiRouter(): express.Router {
   router.post('/storage/test', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
     try {
       const body = req.body ?? {};
-      const backend = body.backend === 's3' ? 's3' : body.backend === 'local' ? 'local' : null;
+      const backend = parseStorageBackend(body.backend);
       if (!backend) {
-        res.status(400).json({ error: 'Ungültiger Speichertyp (erwartet: local oder s3)' });
+        res.status(400).json({ error: 'Ungültiger Speichertyp (erwartet: local, s3 oder webdav)' });
         return;
       }
       const result = await store.testStorageConnection({
         backend,
         s3: body.s3 && typeof body.s3 === 'object' ? body.s3 : undefined,
+        webdav: body.webdav && typeof body.webdav === 'object' ? body.webdav : undefined,
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
@@ -2220,12 +2358,13 @@ export function createApiRouter(): express.Router {
   router.put('/storage/config', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
     try {
       const body = req.body ?? {};
-      const activeBackend =
-        body.activeBackend === 's3' || body.activeBackend === 'local' ? body.activeBackend : undefined;
+      const activeBackend = parseStorageBackend(body.activeBackend) ?? undefined;
       const status = await store.updateStorageConfig({
         activeBackend,
         s3: body.s3 && typeof body.s3 === 'object' ? body.s3 : undefined,
+        webdav: body.webdav && typeof body.webdav === 'object' ? body.webdav : undefined,
         clearSecretAccessKey: body.clearSecretAccessKey === true,
+        clearWebdavPassword: body.clearWebdavPassword === true,
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json(status);
@@ -2239,15 +2378,15 @@ export function createApiRouter(): express.Router {
   router.post('/storage/migrate', requireAuth, requireAdmin, async (req: AuthedRequest, res: Response) => {
     try {
       const body = req.body ?? {};
-      const targetBackend =
-        body.targetBackend === 's3' ? 's3' : body.targetBackend === 'local' ? 'local' : null;
+      const targetBackend = parseStorageBackend(body.targetBackend);
       if (!targetBackend) {
-        res.status(400).json({ error: 'Ungültiger Ziel-Speichertyp (erwartet: local oder s3)' });
+        res.status(400).json({ error: 'Ungültiger Ziel-Speichertyp (erwartet: local, s3 oder webdav)' });
         return;
       }
       const result = await store.migrateStorage({
         targetBackend,
         s3: body.s3 && typeof body.s3 === 'object' ? body.s3 : undefined,
+        webdav: body.webdav && typeof body.webdav === 'object' ? body.webdav : undefined,
         switchActive: body.switchActive !== false,
         deleteSource: body.deleteSource === true,
       });

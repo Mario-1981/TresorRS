@@ -10,7 +10,6 @@ import type {
   ImportFolderMode,
   ImportFormatHint,
   InitialGroupInput,
-  MariaDbConfigInput,
   OidcClientSecretSource,
   OidcDiscoveryTestResult,
   OutgoingShare,
@@ -40,10 +39,13 @@ import type {
   VaultPayload,
   VaultPolicyConfig,
   WebDavSelfTestResponse,
+  WebDavStorageConfigInput,
 } from './types';
 
-// Session token is held strictly in JS memory (never localStorage/sessionStorage)
+// Session token is held strictly in JS memory (never localStorage/sessionStorage);
+// persistent browser sessions are maintained server-side via HttpOnly cookies.
 let sessionToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   sessionToken = token;
@@ -53,8 +55,17 @@ export function getAuthToken(): string | null {
   return sessionToken;
 }
 
-async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  skipUnauthorizedHandler = false
+): Promise<T> {
   const headers = new Headers(options.headers);
+  headers.set('X-Requested-With', 'TresorRS');
   if (sessionToken) {
     headers.set('Authorization', `Bearer ${sessionToken}`);
   }
@@ -62,8 +73,20 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(path, {
+    ...options,
+    credentials: 'same-origin',
+    headers,
+  });
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      !skipUnauthorizedHandler &&
+      path !== '/api/auth/login' &&
+      path !== '/api/sso/oidc/exchange'
+    ) {
+      unauthorizedHandler?.();
+    }
     let message = `Anfrage fehlgeschlagen (${res.status})`;
     try {
       const data = (await res.json()) as { error?: string };
@@ -121,9 +144,17 @@ export const api = {
       body: JSON.stringify({ issuerUrl }),
     }),
 
-  logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, true),
 
-  getMe: () => apiRequest<{ user: PublicUser; groups: PublicGroup[] }>('/api/auth/me'),
+  getMe: () =>
+    apiRequest<{ user: PublicUser; groups: PublicGroup[]; sessionExpiresAt?: number | null }>('/api/auth/me'),
+
+  restoreSession: () =>
+    apiRequest<{ user: PublicUser; groups: PublicGroup[]; sessionExpiresAt?: number | null }>(
+      '/api/auth/me',
+      {},
+      true
+    ),
 
   // Vault
   getVault: () => apiRequest<VaultPayload>('/api/vault'),
@@ -226,13 +257,13 @@ export const api = {
     ),
 
   async downloadAttachment(entryId: string, filename: string): Promise<void> {
-    const headers = new Headers();
+    const headers = new Headers({ 'X-Requested-With': 'TresorRS' });
     if (sessionToken) {
       headers.set('Authorization', `Bearer ${sessionToken}`);
     }
     const res = await fetch(
       `/api/vault/entries/${encodeURIComponent(entryId)}/attachments/${encodeURIComponent(filename)}`,
-      { headers }
+      { headers, credentials: 'same-origin' }
     );
     if (!res.ok) {
       throw new Error('Anhang konnte nicht heruntergeladen werden');
@@ -340,11 +371,11 @@ export const api = {
     }),
 
   async downloadKdbx(username: string): Promise<void> {
-    const headers = new Headers();
+    const headers = new Headers({ 'X-Requested-With': 'TresorRS' });
     if (sessionToken) {
       headers.set('Authorization', `Bearer ${sessionToken}`);
     }
-    const res = await fetch('/api/vault/download', { headers });
+    const res = await fetch('/api/vault/download', { headers, credentials: 'same-origin' });
     if (!res.ok) {
       throw new Error('KDBX4-Datei konnte nicht heruntergeladen werden');
     }
@@ -499,13 +530,13 @@ export const api = {
     }),
 
   async downloadSharedAttachment(shareId: string, entryId: string, filename: string): Promise<void> {
-    const headers = new Headers();
+    const headers = new Headers({ 'X-Requested-With': 'TresorRS' });
     if (sessionToken) {
       headers.set('Authorization', `Bearer ${sessionToken}`);
     }
     const res = await fetch(
       `/api/shares/${encodeURIComponent(shareId)}/entries/${encodeURIComponent(entryId)}/attachments/${encodeURIComponent(filename)}`,
-      { headers }
+      { headers, credentials: 'same-origin' }
     );
     if (!res.ok) {
       throw new Error('Freigegebener Anhang konnte nicht heruntergeladen werden');
@@ -554,37 +585,32 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  // Database Engine & Migration (Admin)
+  // Database Status & Env-Configured DB Sync (Admin)
   getDatabaseStatus: () => apiRequest<DatabaseStatusDto>('/api/database/status'),
 
-  testDatabaseConnection: (payload: {
-    engine: DatabaseEngine;
-    mariadb?: Partial<MariaDbConfigInput>;
-    sqlitePath?: string;
-  }) =>
+  testDatabaseConnection: (payload: { engine: DatabaseEngine }) =>
     apiRequest<DatabaseTestResult>('/api/database/test', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
-  migrateDatabase: (payload: {
-    targetEngine: DatabaseEngine;
-    mariadb?: Partial<MariaDbConfigInput>;
-    sqlitePath?: string;
-    switchActive?: boolean;
-  }) =>
+  migrateDatabase: (payload: { targetEngine: DatabaseEngine }) =>
     apiRequest<{ report: DatabaseMigrationReport; status: DatabaseStatusDto }>('/api/database/migrate', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
   async downloadSqlMigration(targetEngine: DatabaseEngine): Promise<void> {
-    const headers = new Headers({ 'Content-Type': 'application/json' });
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'TresorRS',
+    });
     if (sessionToken) {
       headers.set('Authorization', `Bearer ${sessionToken}`);
     }
     const res = await fetch('/api/database/export-sql', {
       method: 'POST',
+      credentials: 'same-origin',
       headers,
       body: JSON.stringify({ targetEngine }),
     });
@@ -612,12 +638,13 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
-  // Vault & WebDAV Object Storage (Local Filesystem <-> S3, Admin)
+  // Vault & WebDAV Object Storage (Local Filesystem <-> S3 <-> External WebDAV, Admin)
   getStorageStatus: () => apiRequest<StorageStatusDto>('/api/storage/status'),
 
   testStorageConnection: (payload: {
     backend: StorageBackendType;
     s3?: Partial<S3ConfigInput>;
+    webdav?: Partial<WebDavStorageConfigInput>;
   }) =>
     apiRequest<StorageTestResult>('/api/storage/test', {
       method: 'POST',
@@ -627,7 +654,9 @@ export const api = {
   updateStorageConfig: (payload: {
     activeBackend?: StorageBackendType;
     s3?: Partial<S3ConfigInput>;
+    webdav?: Partial<WebDavStorageConfigInput>;
     clearSecretAccessKey?: boolean;
+    clearWebdavPassword?: boolean;
   }) =>
     apiRequest<StorageStatusDto>('/api/storage/config', {
       method: 'PUT',
@@ -637,6 +666,7 @@ export const api = {
   migrateStorage: (payload: {
     targetBackend: StorageBackendType;
     s3?: Partial<S3ConfigInput>;
+    webdav?: Partial<WebDavStorageConfigInput>;
     switchActive?: boolean;
     deleteSource?: boolean;
   }) =>

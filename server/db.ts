@@ -4,7 +4,6 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import mysql from 'mysql2/promise';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
-import { decryptSecret, encryptSecret, hasPersistentEncryptionKey } from './crypto.ts';
 import {
   DEFAULT_SHARE_FIELDS,
   normalizeShareFieldOptions,
@@ -13,6 +12,7 @@ import {
   type DatabaseMigrationLogEntry,
   type GroupRecord,
   type MariaDbConfigInput,
+  type PersistedSessionRecord,
   type PersistedStorageConfig,
   type SsoConfig,
   type StorageMigrationLogEntry,
@@ -23,13 +23,12 @@ import {
   type VaultShareRecord,
 } from './types.ts';
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 const DEFAULT_FIELDS_JSON = JSON.stringify(DEFAULT_SHARE_FIELDS);
 
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
   : path.resolve(process.cwd(), 'data');
-const DB_RUNTIME_CONFIG_FILE = path.resolve(DATA_DIR, 'db-config.json');
 const SAFE_HOST_RE = /^[a-zA-Z0-9._:-]{1,253}$/;
 const SAFE_DB_NAME_RE = /^[a-zA-Z0-9_$-]{1,64}$/;
 
@@ -82,23 +81,26 @@ export interface DatabaseAdapter {
   deleteShare(shareId: string): Promise<void>;
   deleteSharesByTarget(targetType: 'user' | 'group', targetId: string): Promise<void>;
   recordShareImport(record: VaultShareImportRecord): Promise<void>;
+  upsertSession(session: PersistedSessionRecord): Promise<void>;
+  getSessionByHash(tokenHash: string): Promise<PersistedSessionRecord | null>;
+  deleteSessionByHash(tokenHash: string): Promise<void>;
+  deleteSessionsByUser(userId: string): Promise<void>;
+  pruneExpiredSessions(nowMs: number): Promise<void>;
   saveSetting(key: string, value: unknown): Promise<void>;
   appendMigrationLog(entry: DatabaseMigrationLogEntry): Promise<void>;
   clearAllData(): Promise<void>;
   close(): Promise<void>;
 }
 
-export interface PersistedDbConfig {
-  activeEngine: DatabaseEngine;
-  sqlitePath: string;
-  mariadb?: {
-    host: string;
-    port: number;
-    user: string;
-    passwordEnc: string;
-    database: string;
-    ssl: boolean;
-  };
+export function readEnvDbType(): DatabaseEngine {
+  const raw = process.env.DB_TYPE?.trim().toLowerCase();
+  if (!raw || raw === 'sqlite') {
+    return 'sqlite';
+  }
+  if (raw === 'mariadb' || raw === 'mysql') {
+    return 'mariadb';
+  }
+  throw new Error(`Ungültiger Wert für DB_TYPE="${process.env.DB_TYPE}" (erwartet: "sqlite" oder "mariadb")`);
 }
 
 export function resolveSafeSqlitePath(rawPath?: string): string {
@@ -153,52 +155,6 @@ export function readEnvMariaDbConfig(): MariaDbConfigInput | null {
     database,
     ssl: process.env.MARIADB_SSL === 'true',
   });
-}
-
-export async function loadPersistedDbConfig(): Promise<PersistedDbConfig | null> {
-  if (!hasPersistentEncryptionKey()) return null;
-  try {
-    const raw = await fs.readFile(DB_RUNTIME_CONFIG_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as PersistedDbConfig;
-    if (parsed.activeEngine !== 'sqlite' && parsed.activeEngine !== 'mariadb') {
-      return null;
-    }
-    if (parsed.mariadb?.passwordEnc) {
-      // Verify decryptability with current VAULT_ENCRYPTION_KEY
-      decryptSecret(parsed.mariadb.passwordEnc);
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-export async function savePersistedDbConfig(
-  activeEngine: DatabaseEngine,
-  sqlitePath: string,
-  mariadb?: MariaDbConfigInput | null
-): Promise<void> {
-  if (!hasPersistentEncryptionKey()) {
-    return;
-  }
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  const payload: PersistedDbConfig = {
-    activeEngine,
-    sqlitePath: path.basename(sqlitePath),
-    mariadb: mariadb
-      ? {
-          host: mariadb.host,
-          port: mariadb.port,
-          user: mariadb.user,
-          passwordEnc: encryptSecret(mariadb.password),
-          database: mariadb.database,
-          ssl: mariadb.ssl,
-        }
-      : undefined,
-  };
-  const tmp = `${DB_RUNTIME_CONFIG_FILE}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 });
-  await fs.rename(tmp, DB_RUNTIME_CONFIG_FILE);
 }
 
 interface RawUserRow {
@@ -495,6 +451,19 @@ export class SqliteAdapter implements DatabaseAdapter {
         summary TEXT NOT NULL,
         migrated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        auth_method TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        last_activity_at INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions(user_id);
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions(expires_at);
     `);
 
     // Backward-compatible schema upgrade for existing v1/v2 SQLite files
@@ -879,6 +848,58 @@ export class SqliteAdapter implements DatabaseAdapter {
     `).run(record.shareId, record.userId, record.importCount, record.lastImportedAt);
   }
 
+  async upsertSession(session: PersistedSessionRecord): Promise<void> {
+    const db = this.getDb();
+    db.prepare(`
+      INSERT INTO user_sessions (token_hash, user_id, auth_method, created_at, expires_at, last_activity_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(token_hash) DO UPDATE SET
+        expires_at = excluded.expires_at,
+        last_activity_at = excluded.last_activity_at
+    `).run(
+      session.tokenHash,
+      session.userId,
+      session.authMethod,
+      session.createdAt,
+      session.expiresAt,
+      session.lastActivityAt
+    );
+  }
+
+  async getSessionByHash(tokenHash: string): Promise<PersistedSessionRecord | null> {
+    const db = this.getDb();
+    const row = db
+      .prepare(
+        `SELECT token_hash, user_id, auth_method, created_at, expires_at, last_activity_at
+         FROM user_sessions WHERE token_hash = ?`
+      )
+      .get(tokenHash) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      tokenHash: String(row.token_hash),
+      userId: String(row.user_id),
+      authMethod: row.auth_method === 'sso' ? 'sso' : 'local',
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      lastActivityAt: Number(row.last_activity_at),
+    };
+  }
+
+  async deleteSessionByHash(tokenHash: string): Promise<void> {
+    const db = this.getDb();
+    db.prepare('DELETE FROM user_sessions WHERE token_hash = ?').run(tokenHash);
+  }
+
+  async deleteSessionsByUser(userId: string): Promise<void> {
+    const db = this.getDb();
+    db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+  }
+
+  async pruneExpiredSessions(nowMs: number): Promise<void> {
+    const db = this.getDb();
+    db.prepare('DELETE FROM user_sessions WHERE expires_at <= ?').run(nowMs);
+  }
+
   async saveSetting(key: string, value: unknown): Promise<void> {
     const db = this.getDb();
     db.prepare(`
@@ -913,6 +934,7 @@ export class SqliteAdapter implements DatabaseAdapter {
     const db = this.getDb();
     db.exec('BEGIN IMMEDIATE');
     try {
+      db.exec('DELETE FROM user_sessions');
       db.exec('DELETE FROM vault_share_imports');
       db.exec('DELETE FROM vault_shares');
       db.exec('DELETE FROM user_group_members');
@@ -1060,6 +1082,20 @@ export class MariaDbAdapter implements DatabaseAdapter {
         status VARCHAR(32) NOT NULL,
         summary TEXT NOT NULL,
         migrated_at VARCHAR(64) NOT NULL
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        token_hash VARCHAR(64) PRIMARY KEY,
+        user_id VARCHAR(64) NOT NULL,
+        auth_method VARCHAR(16) NOT NULL,
+        created_at BIGINT NOT NULL,
+        expires_at BIGINT NOT NULL,
+        last_activity_at BIGINT NOT NULL,
+        INDEX idx_user_sessions_user_id (user_id),
+        INDEX idx_user_sessions_expires_at (expires_at),
+        CONSTRAINT fk_us_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
@@ -1440,6 +1476,54 @@ export class MariaDbAdapter implements DatabaseAdapter {
     );
   }
 
+  async upsertSession(session: PersistedSessionRecord): Promise<void> {
+    await this.getPool().execute(
+      `INSERT INTO user_sessions (token_hash, user_id, auth_method, created_at, expires_at, last_activity_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         expires_at = VALUES(expires_at),
+         last_activity_at = VALUES(last_activity_at)`,
+      [
+        session.tokenHash,
+        session.userId,
+        session.authMethod,
+        session.createdAt,
+        session.expiresAt,
+        session.lastActivityAt,
+      ]
+    );
+  }
+
+  async getSessionByHash(tokenHash: string): Promise<PersistedSessionRecord | null> {
+    const [rows] = await this.getPool().execute<RowDataPacket[]>(
+      `SELECT token_hash, user_id, auth_method, created_at, expires_at, last_activity_at
+       FROM user_sessions WHERE token_hash = ?`,
+      [tokenHash]
+    );
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      tokenHash: String(row.token_hash),
+      userId: String(row.user_id),
+      authMethod: row.auth_method === 'sso' ? 'sso' : 'local',
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      lastActivityAt: Number(row.last_activity_at),
+    };
+  }
+
+  async deleteSessionByHash(tokenHash: string): Promise<void> {
+    await this.getPool().execute('DELETE FROM user_sessions WHERE token_hash = ?', [tokenHash]);
+  }
+
+  async deleteSessionsByUser(userId: string): Promise<void> {
+    await this.getPool().execute('DELETE FROM user_sessions WHERE user_id = ?', [userId]);
+  }
+
+  async pruneExpiredSessions(nowMs: number): Promise<void> {
+    await this.getPool().execute('DELETE FROM user_sessions WHERE expires_at <= ?', [nowMs]);
+  }
+
   async saveSetting(key: string, value: unknown): Promise<void> {
     await this.getPool().execute(
       `INSERT INTO app_settings (key_name, value_json, updated_at)
@@ -1474,6 +1558,7 @@ export class MariaDbAdapter implements DatabaseAdapter {
     const conn = await this.getPool().getConnection();
     await conn.beginTransaction();
     try {
+      await conn.execute('DELETE FROM user_sessions');
       await conn.execute('DELETE FROM vault_share_imports');
       await conn.execute('DELETE FROM vault_shares');
       await conn.execute('DELETE FROM user_group_members');
@@ -1677,6 +1762,18 @@ export function generateSqlExport(snapshot: DatabaseSnapshot, targetEngine: Data
   summary TEXT NOT NULL,
   migrated_at VARCHAR(64) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`);
+    lines.push('');
+    lines.push(`CREATE TABLE IF NOT EXISTS user_sessions (
+  token_hash VARCHAR(64) PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL,
+  auth_method VARCHAR(16) NOT NULL,
+  created_at BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL,
+  last_activity_at BIGINT NOT NULL,
+  INDEX idx_user_sessions_user_id (user_id),
+  INDEX idx_user_sessions_expires_at (expires_at),
+  CONSTRAINT fk_us_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`);
   } else {
     lines.push('PRAGMA foreign_keys = OFF;');
     lines.push('BEGIN TRANSACTION;');
@@ -1762,6 +1859,16 @@ export function generateSqlExport(snapshot: DatabaseSnapshot, targetEngine: Data
   status TEXT NOT NULL,
   summary TEXT NOT NULL,
   migrated_at TEXT NOT NULL
+);`);
+    lines.push('');
+    lines.push(`CREATE TABLE IF NOT EXISTS user_sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  auth_method TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_activity_at INTEGER NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );`);
   }
 

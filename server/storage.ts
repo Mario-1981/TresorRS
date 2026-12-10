@@ -7,6 +7,7 @@ import type {
   StorageBackendType,
   StorageMigrationReport,
   UserRecord,
+  WebDavStorageConfigInput,
 } from './types.ts';
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
@@ -69,7 +70,7 @@ export function normalizeS3Prefix(raw?: string): string {
   return `${trimmed}/`;
 }
 
-export function isBlockedS3Host(hostname: string): boolean {
+export function isBlockedRemoteStorageHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   // Always block cloud metadata endpoints (AWS/GCP/Azure IMDS)
   if (
@@ -83,7 +84,10 @@ export function isBlockedS3Host(hostname: string): boolean {
   }
 
   // Block loopback unless explicitly permitted for local integration tests / dev
-  const allowLoopback = process.env.S3_ALLOW_LOOPBACK === 'true';
+  const allowLoopback =
+    process.env.STORAGE_ALLOW_LOOPBACK === 'true' ||
+    process.env.S3_ALLOW_LOOPBACK === 'true' ||
+    process.env.WEBDAV_STORAGE_ALLOW_LOOPBACK === 'true';
   if (!allowLoopback) {
     if (
       h === 'localhost' ||
@@ -99,6 +103,8 @@ export function isBlockedS3Host(hostname: string): boolean {
   }
   return false;
 }
+
+export const isBlockedS3Host = isBlockedRemoteStorageHost;
 
 export function validateS3Config(
   input: Partial<S3ConfigInput>,
@@ -194,6 +200,72 @@ export function readEnvS3Config(): S3ConfigInput | null {
     forcePathStyle,
     encryptObjects: process.env.S3_ENCRYPT_OBJECTS?.trim().toLowerCase() === 'true',
     obfuscateKeys: process.env.S3_OBFUSCATE_KEYS?.trim().toLowerCase() === 'true',
+  });
+}
+
+export function validateWebDavStorageConfig(
+  input: Partial<WebDavStorageConfigInput>,
+  options: { requireSecret?: boolean } = {}
+): WebDavStorageConfigInput {
+  const rawUrl = String(input.url || '').trim();
+  if (!rawUrl) {
+    throw new Error('WebDAV-Speicher-URL ist erforderlich (z. B. https://cloud.beispiel.de/remote.php/dav/files/user/tresor)');
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error('Ungültige WebDAV-Speicher-URL');
+  }
+
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new Error('WebDAV-Speicher-URL muss mit https:// oder http:// beginnen');
+  }
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error('WebDAV-Speicher-URL darf keine eingebetteten Zugangsdaten enthalten');
+  }
+  if (isBlockedRemoteStorageHost(parsedUrl.hostname)) {
+    throw new Error('Dieser WebDAV-Host ist aus Sicherheitsgründen (SSRF-Schutz) nicht zulässig');
+  }
+
+  const cleanUrl = `${parsedUrl.origin}${parsedUrl.pathname.replace(/\/+$/, '')}`;
+  const prefix = normalizeS3Prefix(input.prefix);
+
+  const username = String(input.username || '').trim();
+  if (!username || username.length > 128) {
+    throw new Error('WebDAV-Benutzername ist erforderlich (1–128 Zeichen)');
+  }
+
+  const password = typeof input.password === 'string' ? input.password : '';
+  if (options.requireSecret !== false && (!password || password.length > 256)) {
+    throw new Error('WebDAV-Passwort / App-Passwort ist erforderlich (1–256 Zeichen)');
+  }
+
+  return {
+    url: cleanUrl,
+    username,
+    password,
+    prefix,
+    encryptObjects: Boolean(input.encryptObjects),
+    obfuscateKeys: Boolean(input.obfuscateKeys),
+  };
+}
+
+export function readEnvWebDavStorageConfig(): WebDavStorageConfigInput | null {
+  const url = process.env.WEBDAV_STORAGE_URL?.trim();
+  const username = process.env.WEBDAV_STORAGE_USERNAME?.trim();
+  const password = process.env.WEBDAV_STORAGE_PASSWORD ?? '';
+  if (!url || !username || !password) {
+    return null;
+  }
+  return validateWebDavStorageConfig({
+    url,
+    username,
+    password,
+    prefix: process.env.WEBDAV_STORAGE_PREFIX?.trim() || '',
+    encryptObjects: process.env.WEBDAV_STORAGE_ENCRYPT_OBJECTS?.trim().toLowerCase() === 'true',
+    obfuscateKeys: process.env.WEBDAV_STORAGE_OBFUSCATE_KEYS?.trim().toLowerCase() === 'true',
   });
 }
 
@@ -767,6 +839,364 @@ export class S3VaultStorageAdapter implements VaultStorageAdapter {
   }
 }
 
+// ============================================================================
+// Real External WebDAV Storage Adapter (RFC 4918 over HTTPS/HTTP Basic Auth)
+// Compatible with Nextcloud, OwnCloud, Hetzner Storage Box, Apache/Nginx WebDAV
+// ============================================================================
+const WEBDAV_PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:getcontentlength/>
+    <d:resourcetype/>
+  </d:prop>
+</d:propfind>`;
+
+function extractDavXmlTag(block: string, localTag: string): string | null {
+  const re = new RegExp(`<(?:[a-z0-9_-]+:)?${localTag}\\b[^>]*>([\\s\\S]*?)<\\/(?:[a-z0-9_-]+:)?${localTag}>`, 'i');
+  const m = re.exec(block);
+  return m ? decodeXmlEntities(m[1].trim()) : null;
+}
+
+function formatWebDavStorageError(status: number, operation: string, endpoint: string): string {
+  if (status === 401) {
+    return `WebDAV-Authentifizierung fehlgeschlagen (${operation}, HTTP 401): Bitte Benutzername und App-Passwort prüfen.`;
+  }
+  if (status === 403) {
+    return `WebDAV-Zugriff verweigert (${operation}, HTTP 403): Schreib-/Leserechte auf ${endpoint} prüfen.`;
+  }
+  if (status === 404) {
+    return `WebDAV-Pfad nicht gefunden (${operation}, HTTP 404): Basis-URL prüfen.`;
+  }
+  if (status === 409) {
+    return `WebDAV-Konflikt (${operation}, HTTP 409): Übergeordnetes Verzeichnis konnte nicht angelegt werden.`;
+  }
+  if (status === 507) {
+    return `WebDAV-Speicherplatz erschöpft (${operation}, HTTP 507).`;
+  }
+  return `WebDAV-Anfrage fehlgeschlagen (${operation}, HTTP ${status})`;
+}
+
+export class WebDavVaultStorageAdapter implements VaultStorageAdapter {
+  readonly backend: StorageBackendType = 'webdav';
+  readonly config: WebDavStorageConfigInput;
+  private readonly authHeader: string;
+  private readonly createdCollections = new Set<string>();
+
+  constructor(config: WebDavStorageConfigInput) {
+    this.config = validateWebDavStorageConfig(config, { requireSecret: true });
+    this.authHeader = `Basic ${Buffer.from(`${this.config.username}:${this.config.password}`, 'utf8').toString('base64')}`;
+  }
+
+  buildVaultRelativePath(userId: string): string {
+    assertSafeUserId(userId);
+    if (this.config.obfuscateKeys) {
+      return `${this.config.prefix}blobs/${deriveObfuscatedS3Key('vault', userId)}`;
+    }
+    return `${this.config.prefix}vaults/${userId}.kdbx`;
+  }
+
+  buildStagingRelativePath(userId: string, filename: string): string {
+    assertSafeUserId(userId);
+    assertSafeStagingFilename(filename);
+    if (this.config.obfuscateKeys) {
+      return `${this.config.prefix}tmp/${deriveObfuscatedS3Key('staging', `${userId}:${filename}`)}`;
+    }
+    return `${this.config.prefix}webdav-staging/${userId}/${filename}`;
+  }
+
+  getEndpointLabel(): string {
+    const prefixPart = this.config.prefix ? `/${this.config.prefix}` : '/';
+    return `${this.config.url}${prefixPart}`;
+  }
+
+  private buildRequestUrl(relPath: string, trailingSlash = false): URL {
+    const cleanRel = relPath.replace(/^\/+/, '').replace(/\/+$/, '');
+    const encodedRel = cleanRel
+      ? cleanRel
+          .split('/')
+          .filter(Boolean)
+          .map((seg) => encodeURIComponent(seg))
+          .join('/')
+      : '';
+    const full = encodedRel
+      ? `${this.config.url}/${encodedRel}${trailingSlash ? '/' : ''}`
+      : `${this.config.url}${trailingSlash ? '/' : ''}`;
+    const url = new URL(full);
+    if (isBlockedRemoteStorageHost(url.hostname)) {
+      throw new Error('Ziel-Host ist durch SSRF-Schutz blockiert');
+    }
+    return url;
+  }
+
+  private async davFetch(
+    method: 'GET' | 'HEAD' | 'PUT' | 'DELETE' | 'MKCOL' | 'PROPFIND',
+    relPath: string,
+    options: {
+      body?: Uint8Array | string;
+      contentType?: string;
+      depth?: string;
+      trailingSlash?: boolean;
+    } = {}
+  ): Promise<Response> {
+    const url = this.buildRequestUrl(relPath, options.trailingSlash);
+    const headers: Record<string, string> = {
+      Authorization: this.authHeader,
+      'User-Agent': 'TresorRS-WebDAV-Storage/1.0',
+    };
+    if (options.contentType) {
+      headers['Content-Type'] = options.contentType;
+    }
+    if (options.depth !== undefined) {
+      headers.Depth = options.depth;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), S3_TIMEOUT_MS);
+    try {
+      const bodyPayload =
+        options.body === undefined
+          ? undefined
+          : typeof options.body === 'string'
+            ? options.body
+            : Buffer.from(options.body);
+      return await fetch(url.toString(), {
+        method,
+        headers,
+        body: bodyPayload,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new Error(`WebDAV-Zeitüberschreitung nach ${Math.round(S3_TIMEOUT_MS / 1000)} Sekunden (${this.config.url})`);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`WebDAV-Verbindungsfehler (${this.config.url}): ${msg}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async ensureCollection(relDir: string): Promise<void> {
+    const segments = relDir
+      .replace(/^\/+/, '')
+      .replace(/\/+$/, '')
+      .split('/')
+      .filter(Boolean);
+    let current = '';
+    for (const seg of segments) {
+      current = current ? `${current}/${seg}` : seg;
+      if (this.createdCollections.has(current)) {
+        continue;
+      }
+      const res = await this.davFetch('MKCOL', current, { trailingSlash: true });
+      // 201 Created, 200/204 OK, 405 Method Not Allowed (already exists), 301 Moved Permanently (already exists)
+      if (res.status === 201 || res.status === 200 || res.status === 204 || res.status === 405 || res.status === 301) {
+        this.createdCollections.add(current);
+        continue;
+      }
+      if (!res.ok) {
+        this.createdCollections.clear();
+        throw new Error(formatWebDavStorageError(res.status, 'MKCOL', this.config.url));
+      }
+      this.createdCollections.add(current);
+    }
+  }
+
+  private async putObject(relPath: string, bytes: Uint8Array, contentType: string): Promise<void> {
+    const lastSlash = relPath.lastIndexOf('/');
+    const parentDir = lastSlash > 0 ? relPath.slice(0, lastSlash) : '';
+    if (parentDir) {
+      await this.ensureCollection(parentDir);
+    }
+
+    let res = await this.davFetch('PUT', relPath, { body: bytes, contentType });
+    if ((res.status === 409 || res.status === 404) && parentDir) {
+      // Parent collection may have been deleted externally — clear cache, recreate and retry once
+      this.createdCollections.clear();
+      await this.ensureCollection(parentDir);
+      res = await this.davFetch('PUT', relPath, { body: bytes, contentType });
+    }
+    if (!res.ok) {
+      throw new Error(formatWebDavStorageError(res.status, 'PUT', this.config.url));
+    }
+  }
+
+  private async getObject(relPath: string): Promise<Uint8Array | null> {
+    const res = await this.davFetch('GET', relPath);
+    if (res.status === 404) {
+      return null;
+    }
+    if (!res.ok) {
+      throw new Error(formatWebDavStorageError(res.status, 'GET', this.config.url));
+    }
+    const ab = await res.arrayBuffer();
+    return new Uint8Array(ab);
+  }
+
+  private async headObject(relPath: string): Promise<StagingFileStat | null> {
+    const res = await this.davFetch('HEAD', relPath);
+    if (res.status === 404) {
+      return null;
+    }
+    if (!res.ok) {
+      throw new Error(formatWebDavStorageError(res.status, 'HEAD', this.config.url));
+    }
+    const size = Number(res.headers.get('content-length') || 0);
+    const lastModRaw = res.headers.get('last-modified');
+    const parsedDate = lastModRaw ? new Date(lastModRaw) : new Date();
+    const mtime = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+    return { size: Number.isFinite(size) ? size : 0, mtime };
+  }
+
+  private async deleteObject(relPath: string): Promise<void> {
+    const res = await this.davFetch('DELETE', relPath);
+    if (res.status === 404 || res.status === 204 || res.status === 200) {
+      return;
+    }
+    throw new Error(formatWebDavStorageError(res.status, 'DELETE', this.config.url));
+  }
+
+  async readVault(userId: string): Promise<Uint8Array> {
+    const raw = await this.getObject(this.buildVaultRelativePath(userId));
+    if (!raw) {
+      throw new Error(`Tresordatei für Benutzer "${userId}" nicht auf dem WebDAV-Speicher gefunden`);
+    }
+    return this.config.encryptObjects ? decryptS3Blob(raw, `vault:${userId}`) : raw;
+  }
+
+  async writeVault(userId: string, bytes: Uint8Array): Promise<void> {
+    const payload = this.config.encryptObjects ? encryptS3Blob(bytes, `vault:${userId}`) : bytes;
+    const contentType =
+      this.config.encryptObjects || this.config.obfuscateKeys
+        ? 'application/octet-stream'
+        : 'application/x-keepass2';
+    await this.putObject(this.buildVaultRelativePath(userId), payload, contentType);
+  }
+
+  async deleteVault(userId: string): Promise<void> {
+    await this.deleteObject(this.buildVaultRelativePath(userId));
+  }
+
+  async vaultExists(userId: string): Promise<boolean> {
+    const stat = await this.headObject(this.buildVaultRelativePath(userId));
+    return stat !== null;
+  }
+
+  async statStaging(userId: string, filename: string): Promise<StagingFileStat | null> {
+    const stat = await this.headObject(this.buildStagingRelativePath(userId, filename));
+    if (!stat) return null;
+    if (this.config.encryptObjects) {
+      return { size: Math.max(0, stat.size - 28), mtime: stat.mtime };
+    }
+    return stat;
+  }
+
+  async readStaging(userId: string, filename: string): Promise<Uint8Array | null> {
+    const raw = await this.getObject(this.buildStagingRelativePath(userId, filename));
+    if (!raw) return null;
+    return this.config.encryptObjects ? decryptS3Blob(raw, `staging:${userId}:${filename}`) : raw;
+  }
+
+  async writeStaging(userId: string, filename: string, bytes: Uint8Array): Promise<void> {
+    const payload = this.config.encryptObjects ? encryptS3Blob(bytes, `staging:${userId}:${filename}`) : bytes;
+    await this.putObject(this.buildStagingRelativePath(userId, filename), payload, 'application/octet-stream');
+  }
+
+  async deleteStaging(userId: string, filename: string): Promise<void> {
+    await this.deleteObject(this.buildStagingRelativePath(userId, filename));
+  }
+
+  async listVaultSummary(): Promise<StorageSummary> {
+    const dirRel = this.config.obfuscateKeys
+      ? `${this.config.prefix}blobs`
+      : `${this.config.prefix}vaults`;
+    const res = await this.davFetch('PROPFIND', dirRel, {
+      depth: '1',
+      contentType: 'application/xml; charset=utf-8',
+      body: WEBDAV_PROPFIND_BODY,
+      trailingSlash: true,
+    });
+
+    if (res.status === 404) {
+      return { objectCount: 0, totalBytes: 0 };
+    }
+    if (res.status !== 207 && !res.ok) {
+      throw new Error(formatWebDavStorageError(res.status, 'PROPFIND', this.config.url));
+    }
+
+    const xml = await res.text();
+    const responseRe = /<(?:[a-z0-9_-]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?response>/gi;
+    const obfuscatedRe = /^[a-f0-9]{64}$/;
+    let objectCount = 0;
+    let totalBytes = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = responseRe.exec(xml)) !== null) {
+      const block = match[1];
+      if (/<(?:[a-z0-9_-]+:)?collection\b/i.test(block)) {
+        continue;
+      }
+      const hrefRaw = extractDavXmlTag(block, 'href') || '';
+      if (!hrefRaw || hrefRaw.endsWith('/')) {
+        continue;
+      }
+      let decodedHref = hrefRaw;
+      try {
+        decodedHref = decodeURIComponent(hrefRaw);
+      } catch {
+        // keep raw
+      }
+      const fileName = decodedHref.split('/').filter(Boolean).pop() || '';
+      const matchesVault = this.config.obfuscateKeys
+        ? obfuscatedRe.test(fileName)
+        : fileName.endsWith('.kdbx');
+      if (matchesVault) {
+        const sizeStr = extractDavXmlTag(block, 'getcontentlength') || '0';
+        objectCount++;
+        totalBytes += Number(sizeStr) || 0;
+      }
+    }
+
+    return { objectCount, totalBytes };
+  }
+
+  async testConnection(): Promise<StorageProbeResult> {
+    const started = performance.now();
+    const probeId = crypto.randomBytes(16).toString('hex');
+    const probeRelPath = this.config.obfuscateKeys
+      ? `${this.config.prefix}tmp/${probeId}`
+      : `${this.config.prefix}webdav-staging/.tresor-healthcheck-${probeId}`;
+    const probePlain = crypto.randomBytes(32);
+    const probePayload = this.config.encryptObjects ? encryptS3Blob(probePlain, `probe:${probeId}`) : probePlain;
+
+    // 1. Verify MKCOL + PUT + GET + optional AES-256-GCM decrypt + DELETE
+    await this.putObject(probeRelPath, probePayload, 'application/octet-stream');
+    try {
+      const rawBack = await this.getObject(probeRelPath);
+      if (!rawBack) {
+        throw new Error('WebDAV-Integritätstest fehlgeschlagen: Probe-Datei konnte nicht zurückgelesen werden');
+      }
+      const readBack = this.config.encryptObjects ? decryptS3Blob(rawBack, `probe:${probeId}`) : rawBack;
+      if (readBack.byteLength !== probePlain.byteLength || !crypto.timingSafeEqual(probePlain, readBack)) {
+        throw new Error('WebDAV-Integritätstest fehlgeschlagen: Gelesene Bytes stimmen nicht überein');
+      }
+    } finally {
+      await this.deleteObject(probeRelPath).catch(() => undefined);
+    }
+
+    // 2. Verify PROPFIND Depth: 1 on vault directory
+    const summary = await this.listVaultSummary();
+
+    return {
+      latencyMs: Math.round(performance.now() - started),
+      endpointLabel: this.getEndpointLabel(),
+      writeVerified: true,
+      objectCount: summary.objectCount,
+    };
+  }
+}
+
 function isSamePhysicalVaultKey(source: VaultStorageAdapter, target: VaultStorageAdapter, userId: string): boolean {
   if (source instanceof S3VaultStorageAdapter && target instanceof S3VaultStorageAdapter) {
     return (
@@ -775,11 +1205,17 @@ function isSamePhysicalVaultKey(source: VaultStorageAdapter, target: VaultStorag
       source.buildVaultKey(userId) === target.buildVaultKey(userId)
     );
   }
+  if (source instanceof WebDavVaultStorageAdapter && target instanceof WebDavVaultStorageAdapter) {
+    return (
+      source.config.url === target.config.url &&
+      source.buildVaultRelativePath(userId) === target.buildVaultRelativePath(userId)
+    );
+  }
   return source.backend === 'local' && target.backend === 'local';
 }
 
 // ============================================================================
-// Bidirectional Vault Migration (Local <-> S3 & S3 <-> S3) with SHA-256 Check
+// Bidirectional Vault Migration (Local <-> S3 <-> WebDAV) with SHA-256 Check
 // ============================================================================
 export async function migrateVaultFilesBetweenAdapters(
   source: VaultStorageAdapter,
