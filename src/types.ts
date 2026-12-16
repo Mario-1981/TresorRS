@@ -75,6 +75,8 @@ export interface OidcDiscoveryTestResult {
   pkceS256Supported: boolean;
   authMethods: string[];
   signingAlgs: string[];
+  supportedSigningAlgs?: string[];
+  postQuantumSigningAlgs?: string[];
 }
 
 export interface VaultFolder {

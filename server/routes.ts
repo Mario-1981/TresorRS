@@ -51,7 +51,9 @@ import {
   createSsoExchangeCode,
   discoverOidcProvider,
   isSafeOidcUrl,
+  POST_QUANTUM_JWT_ALGS,
   startOidcAuthorization,
+  SUPPORTED_JWT_ALGS,
 } from './oidc.ts';
 import { evaluateLoginPasswordPolicy } from './passwordPolicy.ts';
 import { store } from './store.ts';
@@ -687,6 +689,11 @@ export function createApiRouter(): express.Router {
         return;
       }
       const doc = await discoverOidcProvider(requestedIssuer, { bypassCache: true });
+      const signingAlgs = doc.id_token_signing_alg_values_supported || [];
+      const supportedSigningAlgs = signingAlgs.filter((alg) => SUPPORTED_JWT_ALGS.has(alg));
+      const postQuantumSigningAlgs = signingAlgs.filter((alg) =>
+        (POST_QUANTUM_JWT_ALGS as readonly string[]).includes(alg)
+      );
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
@@ -697,7 +704,9 @@ export function createApiRouter(): express.Router {
         jwksUri: doc.jwks_uri,
         pkceS256Supported: !doc.code_challenge_methods_supported || doc.code_challenge_methods_supported.includes('S256'),
         authMethods: doc.token_endpoint_auth_methods_supported || [],
-        signingAlgs: doc.id_token_signing_alg_values_supported || [],
+        signingAlgs,
+        supportedSigningAlgs,
+        postQuantumSigningAlgs,
       });
     } catch (err) {
       res.status(400).json({

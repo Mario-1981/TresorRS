@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import type { SsoConfig } from './types.ts';
 
 export interface OidcDiscoveryDocument {
@@ -18,7 +19,10 @@ interface JwkKey {
   kty: string;
   kid?: string;
   use?: string;
+  key_ops?: unknown;
   alg?: string;
+  crv?: string;
+  pub?: unknown;
   [key: string]: unknown;
 }
 
@@ -297,74 +301,20 @@ async function fetchJwks(jwksUri: string, forceRefresh = false): Promise<JwkKey[
   return keys;
 }
 
-function selectJwk(keys: JwkKey[], kid?: string, alg?: string): JwkKey | null {
-  const sigKeys = keys.filter((k) => !k.use || k.use === 'sig');
-  if (kid) {
-    const exact = sigKeys.find((k) => k.kid === kid);
-    if (exact) return exact;
-    return null;
-  }
-  if (alg) {
-    const byAlg = sigKeys.filter((k) => !k.alg || k.alg === alg);
-    if (byAlg.length === 1) return byAlg[0];
-  }
-  if (sigKeys.length === 1) return sigKeys[0];
-  return null;
-}
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const MAX_ID_TOKEN_LENGTH = 65_536;
 
-function verifyJwtSignatureWithJwk(
-  alg: string,
-  signingInput: Buffer,
-  signature: Buffer,
-  jwk: JwkKey
-): boolean {
-  const publicKey = crypto.createPublicKey({
-    key: jwk as crypto.JsonWebKey,
-    format: 'jwk',
-  });
+type MlDsaAlg = 'ML-DSA-44' | 'ML-DSA-65' | 'ML-DSA-87';
 
-  switch (alg) {
-    case 'RS256':
-      return crypto.verify('sha256', signingInput, publicKey, signature);
-    case 'RS384':
-      return crypto.verify('sha384', signingInput, publicKey, signature);
-    case 'RS512':
-      return crypto.verify('sha512', signingInput, publicKey, signature);
-    case 'PS256':
-      return crypto.verify(
-        'sha256',
-        signingInput,
-        { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 },
-        signature
-      );
-    case 'PS384':
-      return crypto.verify(
-        'sha384',
-        signingInput,
-        { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 48 },
-        signature
-      );
-    case 'PS512':
-      return crypto.verify(
-        'sha512',
-        signingInput,
-        { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 64 },
-        signature
-      );
-    case 'ES256':
-      return crypto.verify('sha256', signingInput, { key: publicKey, dsaEncoding: 'ieee-p1363' }, signature);
-    case 'ES384':
-      return crypto.verify('sha384', signingInput, { key: publicKey, dsaEncoding: 'ieee-p1363' }, signature);
-    case 'ES512':
-      return crypto.verify('sha512', signingInput, { key: publicKey, dsaEncoding: 'ieee-p1363' }, signature);
-    case 'EdDSA':
-      return crypto.verify(null, signingInput, publicKey, signature);
-    default:
-      return false;
-  }
-}
+const ML_DSA_VERIFIERS: Record<MlDsaAlg, typeof ml_dsa65> = {
+  'ML-DSA-44': ml_dsa44,
+  'ML-DSA-65': ml_dsa65,
+  'ML-DSA-87': ml_dsa87,
+};
 
-const SUPPORTED_JWT_ALGS = new Set([
+export const POST_QUANTUM_JWT_ALGS: readonly MlDsaAlg[] = ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'];
+
+export const SUPPORTED_JWT_ALGS = new Set<string>([
   'RS256',
   'RS384',
   'RS512',
@@ -375,9 +325,175 @@ const SUPPORTED_JWT_ALGS = new Set([
   'ES384',
   'ES512',
   'EdDSA',
+  ...POST_QUANTUM_JWT_ALGS,
 ]);
 
-async function verifyIdToken(
+function isMlDsaAlg(alg: string): alg is MlDsaAlg {
+  return alg === 'ML-DSA-44' || alg === 'ML-DSA-65' || alg === 'ML-DSA-87';
+}
+
+function decodeStrictBase64Url(input: string): Uint8Array | null {
+  if (!input || !BASE64URL_RE.test(input) || input.length % 4 === 1) {
+    return null;
+  }
+  const buf = base64UrlToBuffer(input);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function isJwkCompatibleWithAlg(jwk: JwkKey, alg: string): boolean {
+  if (jwk.use !== undefined && jwk.use !== 'sig') {
+    return false;
+  }
+  if (jwk.key_ops !== undefined) {
+    if (!Array.isArray(jwk.key_ops) || !jwk.key_ops.includes('verify')) {
+      return false;
+    }
+  }
+  if (jwk.alg !== undefined && jwk.alg !== alg) {
+    return false;
+  }
+
+  if (isMlDsaAlg(alg)) {
+    // RFC 9964 (JOSE ML-DSA): kty MUST be "AKP", alg MUST match the exact ML-DSA parameter set,
+    // and public key bytes MUST be carried in the base64url-encoded "pub" member.
+    return (
+      jwk.kty === 'AKP' &&
+      jwk.alg === alg &&
+      typeof jwk.pub === 'string' &&
+      jwk.pub.length > 0
+    );
+  }
+
+  switch (alg) {
+    case 'RS256':
+    case 'RS384':
+    case 'RS512':
+    case 'PS256':
+    case 'PS384':
+    case 'PS512':
+      return jwk.kty === 'RSA';
+    case 'ES256':
+      return jwk.kty === 'EC' && (!jwk.crv || jwk.crv === 'P-256');
+    case 'ES384':
+      return jwk.kty === 'EC' && (!jwk.crv || jwk.crv === 'P-384');
+    case 'ES512':
+      return jwk.kty === 'EC' && (!jwk.crv || jwk.crv === 'P-521');
+    case 'EdDSA':
+      return jwk.kty === 'OKP';
+    default:
+      return false;
+  }
+}
+
+function selectJwk(keys: JwkKey[], kid?: string, alg?: string): JwkKey | null {
+  const candidates = alg
+    ? keys.filter((k) => isJwkCompatibleWithAlg(k, alg))
+    : keys.filter((k) => !k.use || k.use === 'sig');
+
+  if (kid) {
+    const exact = candidates.find((k) => k.kid === kid);
+    if (exact) return exact;
+    return null;
+  }
+  if (alg) {
+    const exactAlg = candidates.filter((k) => k.alg === alg);
+    if (exactAlg.length === 1) return exactAlg[0];
+  }
+  if (candidates.length === 1) return candidates[0];
+  return null;
+}
+
+function verifyMlDsaSignatureWithJwk(
+  alg: MlDsaAlg,
+  signingInput: Buffer,
+  signature: Uint8Array,
+  jwk: JwkKey
+): boolean {
+  if (!isJwkCompatibleWithAlg(jwk, alg) || typeof jwk.pub !== 'string') {
+    return false;
+  }
+  const publicKey = decodeStrictBase64Url(jwk.pub);
+  if (!publicKey) {
+    return false;
+  }
+  const verifier = ML_DSA_VERIFIERS[alg];
+  if (
+    publicKey.length !== verifier.lengths.publicKey ||
+    signature.length !== verifier.lengths.signature
+  ) {
+    return false;
+  }
+  const message = new Uint8Array(
+    signingInput.buffer,
+    signingInput.byteOffset,
+    signingInput.byteLength
+  );
+  // RFC 9964 mandates pure FIPS 204 ML-DSA with an empty context string (ctx = "")
+  return verifier.verify(signature, message, publicKey);
+}
+
+function verifyJwtSignatureWithJwk(
+  alg: string,
+  signingInput: Buffer,
+  signature: Uint8Array,
+  jwk: JwkKey
+): boolean {
+  if (!isJwkCompatibleWithAlg(jwk, alg)) {
+    return false;
+  }
+
+  if (isMlDsaAlg(alg)) {
+    return verifyMlDsaSignatureWithJwk(alg, signingInput, signature, jwk);
+  }
+
+  const publicKey = crypto.createPublicKey({
+    key: jwk as crypto.JsonWebKey,
+    format: 'jwk',
+  });
+  const sigBuf = Buffer.from(signature.buffer, signature.byteOffset, signature.byteLength);
+
+  switch (alg) {
+    case 'RS256':
+      return crypto.verify('sha256', signingInput, publicKey, sigBuf);
+    case 'RS384':
+      return crypto.verify('sha384', signingInput, publicKey, sigBuf);
+    case 'RS512':
+      return crypto.verify('sha512', signingInput, publicKey, sigBuf);
+    case 'PS256':
+      return crypto.verify(
+        'sha256',
+        signingInput,
+        { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 },
+        sigBuf
+      );
+    case 'PS384':
+      return crypto.verify(
+        'sha384',
+        signingInput,
+        { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 48 },
+        sigBuf
+      );
+    case 'PS512':
+      return crypto.verify(
+        'sha512',
+        signingInput,
+        { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: 64 },
+        sigBuf
+      );
+    case 'ES256':
+      return crypto.verify('sha256', signingInput, { key: publicKey, dsaEncoding: 'ieee-p1363' }, sigBuf);
+    case 'ES384':
+      return crypto.verify('sha384', signingInput, { key: publicKey, dsaEncoding: 'ieee-p1363' }, sigBuf);
+    case 'ES512':
+      return crypto.verify('sha512', signingInput, { key: publicKey, dsaEncoding: 'ieee-p1363' }, sigBuf);
+    case 'EdDSA':
+      return crypto.verify(null, signingInput, publicKey, sigBuf);
+    default:
+      return false;
+  }
+}
+
+export async function verifyIdToken(
   idToken: string,
   params: {
     jwksUri: string;
@@ -386,6 +502,9 @@ async function verifyIdToken(
     expectedNonce: string;
   }
 ): Promise<Record<string, unknown>> {
+  if (!idToken || idToken.length > MAX_ID_TOKEN_LENGTH) {
+    throw new Error('Ungültige ID-Token-Größe');
+  }
   const parts = idToken.split('.');
   if (parts.length !== 3) {
     throw new Error('Ungültiges ID-Token-Format');
@@ -395,12 +514,25 @@ async function verifyIdToken(
   let header: { alg?: string; kid?: string; typ?: string };
   let payload: Record<string, unknown>;
   try {
-    header = JSON.parse(base64UrlToBuffer(headerB64).toString('utf8')) as {
-      alg?: string;
-      kid?: string;
-      typ?: string;
-    };
-    payload = JSON.parse(base64UrlToBuffer(payloadB64).toString('utf8')) as Record<string, unknown>;
+    const headerBytes = decodeStrictBase64Url(headerB64);
+    const payloadBytes = decodeStrictBase64Url(payloadB64);
+    if (!headerBytes || !payloadBytes) {
+      throw new Error('Ungültige Base64URL-Kodierung');
+    }
+    const parsedHeader = JSON.parse(Buffer.from(headerBytes).toString('utf8')) as unknown;
+    const parsedPayload = JSON.parse(Buffer.from(payloadBytes).toString('utf8')) as unknown;
+    if (
+      !parsedHeader ||
+      typeof parsedHeader !== 'object' ||
+      Array.isArray(parsedHeader) ||
+      !parsedPayload ||
+      typeof parsedPayload !== 'object' ||
+      Array.isArray(parsedPayload)
+    ) {
+      throw new Error('Ungültiges JSON-Objekt');
+    }
+    header = parsedHeader as { alg?: string; kid?: string; typ?: string };
+    payload = parsedPayload as Record<string, unknown>;
   } catch {
     throw new Error('ID-Token konnte nicht dekodiert werden');
   }
@@ -410,8 +542,11 @@ async function verifyIdToken(
     throw new Error(`Nicht unterstützter ID-Token-Signaturalgorithmus: ${alg || 'unbekannt'}`);
   }
 
+  const signature = decodeStrictBase64Url(sigB64);
+  if (!signature || signature.length === 0) {
+    throw new Error('Ungültige Signaturkodierung im OIDC ID-Token');
+  }
   const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'ascii');
-  const signature = base64UrlToBuffer(sigB64);
 
   let keys = await fetchJwks(params.jwksUri, false);
   let jwk = selectJwk(keys, header.kid, alg);

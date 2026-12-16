@@ -36,7 +36,7 @@ COPY package.json ./
 RUN node -e '\
   const fs = require("node:fs"); \
   const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8")); \
-  const keep = ["dotenv", "express", "hash-wasm", "kdbxweb", "mysql2", "otpauth"]; \
+  const keep = ["@noble/post-quantum", "dotenv", "express", "hash-wasm", "kdbxweb", "mysql2", "otpauth"]; \
   const dependencies = {}; \
   for (const name of keep) { \
     if (pkg.dependencies && pkg.dependencies[name]) { \

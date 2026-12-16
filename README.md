@@ -25,7 +25,7 @@
 - **Multi-Format- & KeePass-Import**
   - Import bestehender `.kdbx`-Dateien (inkl. Keyfile) sowie CSV/JSON-Exporte anderer Passwortmanager direkt in den eigenen Tresor
 - **Authentifizierung, Persistente Sitzungen & Passwortrichtlinien**
-  - Lokale Anmeldung oder **OpenID Connect (OIDC) SSO** mit Gruppen-Zuordnung und automatischer Benutzeranlage
+  - Lokale Anmeldung oder **OpenID Connect (OIDC) SSO** mit Gruppen-Zuordnung, automatischer Benutzeranlage und Unterstützung für klassische (`RS*`, `PS*`, `ES*`, `EdDSA`) sowie **quantensichere Post-Quantum-Signaturalgorithmen (`ML-DSA-65`, `ML-DSA-87`, `ML-DSA-44` nach FIPS 204 / RFC 9964, kompatibel mit Pocket ID)**
   - Datenbank-gestützte **HttpOnly-Cookie-Sitzungen** mit konfigurierbarem Timeout und optionaler Sliding-Session-Verlängerung (überleben Container-Neustarts und arbeiten nahtlos über mehrere Instanzen mit MariaDB)
   - Verbindliche Anmeldepasswort-Richtlinie: mindestens **8 Zeichen** sowie mindestens **3 von 4 Zeichenklassen** (Großbuchstaben, Kleinbuchstaben, Ziffern, Sonderzeichen)
   - Eigener Menüpunkt **Doppelte Passwörter** zum Auffinden mehrfach genutzter Passwörter im Tresor

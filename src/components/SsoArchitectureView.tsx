@@ -389,7 +389,9 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
               </div>
               <p className="text-xs text-slate-600 dark:text-slate-400">
                 Verbinden Sie Keycloak, Authentik, Authelia, Pocket ID, Microsoft Entra ID oder Okta per echtem
-                Authorization-Code-Flow mit PKCE und JWKS-Signaturprüfung.
+                Authorization-Code-Flow mit PKCE und JWKS-Signaturprüfung (RS/PS/ES, EdDSA sowie quantensicheres{' '}
+                <span className="font-mono text-slate-700 dark:text-slate-300">ML-DSA-65</span> &amp;{' '}
+                <span className="font-mono text-slate-700 dark:text-slate-300">ML-DSA-87</span> nach FIPS 204 / RFC 9964).
               </p>
             </div>
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -504,6 +506,20 @@ export function SsoArchitectureView({ currentUser }: SsoArchitectureViewProps) {
                         title={discoveryResult.userinfoEndpoint}
                       >
                         {discoveryResult.userinfoEndpoint}
+                      </dd>
+                    </div>
+                  )}
+                  {discoveryResult.signingAlgs.length > 0 && (
+                    <div className="sm:col-span-2 min-w-0">
+                      <dt className="text-slate-500 dark:text-slate-400">Signaturalgorithmen (ID-Token)</dt>
+                      <dd className="text-slate-900 dark:text-slate-100 break-words">
+                        {discoveryResult.signingAlgs.join(', ')}
+                        {discoveryResult.postQuantumSigningAlgs &&
+                          discoveryResult.postQuantumSigningAlgs.length > 0 && (
+                            <span className="ml-2 font-sans font-medium text-emerald-700 dark:text-emerald-400">
+                              · Quantensicher kompatibel ({discoveryResult.postQuantumSigningAlgs.join(', ')})
+                            </span>
+                          )}
                       </dd>
                     </div>
                   )}
