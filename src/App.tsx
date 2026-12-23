@@ -234,6 +234,7 @@ export default function App() {
       setBannerNotice(null);
       setPasswordPolicyWarning(false);
       setChangePasswordOpen(false);
+      setCreateEntryNonce(0);
       setSsoAuthError('Ihre Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.');
     });
     return () => setUnauthorizedHandler(null);
@@ -293,6 +294,7 @@ export default function App() {
     setBannerNotice(null);
     setPasswordPolicyWarning(false);
     setChangePasswordOpen(false);
+    setCreateEntryNonce(0);
     void loadStatus();
   };
 
@@ -314,6 +316,10 @@ export default function App() {
     setSelectedFolderId(entry.folderId);
     setFocusEntryId(entry.id);
     setActiveSection('vault');
+  }, []);
+
+  const handleCreateModalRequestHandled = useCallback(() => {
+    setCreateEntryNonce(0);
   }, []);
 
   if (statusError) {
@@ -854,6 +860,7 @@ export default function App() {
               onEditFolder={(folder) => setFolderModal({ mode: 'edit', folder })}
               onDeleteFolder={(folder) => setFolderModal({ mode: 'delete', folder })}
               createModalRequestNonce={createEntryNonce}
+              onCreateModalRequestHandled={handleCreateModalRequestHandled}
               focusEntryId={focusEntryId}
               onFocusEntryHandled={() => setFocusEntryId(null)}
             />

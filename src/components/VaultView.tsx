@@ -78,6 +78,7 @@ interface VaultViewProps {
   onEditFolder?: (folder: VaultFolder) => void;
   onDeleteFolder?: (folder: VaultFolder) => void;
   createModalRequestNonce: number;
+  onCreateModalRequestHandled?: () => void;
   focusEntryId?: string | null;
   onFocusEntryHandled?: () => void;
 }
@@ -114,6 +115,7 @@ export function VaultView({
   onEditFolder,
   onDeleteFolder,
   createModalRequestNonce,
+  onCreateModalRequestHandled,
   focusEntryId,
   onFocusEntryHandled,
 }: VaultViewProps) {
@@ -178,8 +180,9 @@ export function VaultView({
     if (createModalRequestNonce > 0) {
       setEditingEntry(null);
       setEditorOpen(true);
+      onCreateModalRequestHandled?.();
     }
-  }, [createModalRequestNonce]);
+  }, [createModalRequestNonce, onCreateModalRequestHandled]);
 
   // Focus a specific entry when navigated from DuplicatesView
   useEffect(() => {
