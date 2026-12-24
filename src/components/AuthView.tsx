@@ -119,6 +119,13 @@ export function AuthView({
     setSsoPending(true);
     try {
       const { authorizationUrl } = await api.startOidcLogin();
+      const parsedAuthUrl = new URL(authorizationUrl);
+      const allowedScheme =
+        parsedAuthUrl.protocol === 'https:' ||
+        (parsedAuthUrl.protocol === 'http:' && window.location.protocol === 'http:');
+      if (!allowedScheme) {
+        throw new Error('Ungültige SSO-Zieladresse erhalten');
+      }
       const isEmbedded = window.self !== window.top;
 
       if (isEmbedded) {

@@ -11,6 +11,7 @@ import {
   hashSecret,
   hashSessionToken,
   hasPersistentEncryptionKey,
+  verifyDummySecret,
   verifySecret,
 } from './crypto.ts';
 import { clearOidcCaches } from './oidc.ts';
@@ -190,6 +191,8 @@ class VaultStore {
   private bootstrapLock = false;
   private migrationLock = false;
   private storageMigrationLock = false;
+  private vaultOpLocks = new Map<string, Promise<unknown>>();
+  private ssoProvisionLocks = new Map<string, Promise<unknown>>();
 
   private db: DatabaseAdapter | null = null;
   private sqlitePath: string = resolveSafeSqlitePath();
@@ -964,20 +967,66 @@ class VaultStore {
     return decryptSecret(user.webdavTokenEnc);
   }
 
+  /**
+   * Serializes read-modify-write KDBX4 operations per user to prevent lost updates
+   * and file corruption under concurrent browser or WebDAV requests.
+   */
+  async withUserVaultLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.vaultOpLocks.get(userId) || Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => gate);
+    this.vaultOpLocks.set(userId, chained);
+
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.vaultOpLocks.get(userId) === chained) {
+        this.vaultOpLocks.delete(userId);
+      }
+    }
+  }
+
+  private async withSsoProvisionLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.ssoProvisionLocks.get(lockKey) || Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => gate);
+    this.ssoProvisionLocks.set(lockKey, chained);
+
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.ssoProvisionLocks.get(lockKey) === chained) {
+        this.ssoProvisionLocks.delete(lockKey);
+      }
+    }
+  }
+
   async rotateUserKdbxPassword(userId: string): Promise<{ newPassword: string; rotatedAt: string }> {
-    const user = this.users.get(userId);
-    if (!user) throw new Error('Benutzer nicht gefunden');
+    return this.withUserVaultLock(userId, async () => {
+      const user = this.users.get(userId);
+      if (!user) throw new Error('Benutzer nicht gefunden');
 
-    const currentPassword = decryptSecret(user.kdbxPasswordEnc);
-    const nextPassword = generateKdbxPassword(this.vaultPolicy.autoPasswordLength);
-    const currentBytes = await this.readVaultBytes(userId);
-    const nextBytes = await rotateKdbxMasterPassword(currentBytes, currentPassword, nextPassword);
+      const currentPassword = decryptSecret(user.kdbxPasswordEnc);
+      const nextPassword = generateKdbxPassword(this.vaultPolicy.autoPasswordLength);
+      const currentBytes = await this.readVaultBytes(userId);
+      const nextBytes = await rotateKdbxMasterPassword(currentBytes, currentPassword, nextPassword);
 
-    const rotatedAt = new Date().toISOString();
-    user.kdbxPasswordEnc = encryptSecret(nextPassword);
-    user.kdbxPasswordRotatedAt = rotatedAt;
-    await this.writeVaultBytes(userId, nextBytes, false);
-    return { newPassword: nextPassword, rotatedAt };
+      const rotatedAt = new Date().toISOString();
+      user.kdbxPasswordEnc = encryptSecret(nextPassword);
+      user.kdbxPasswordRotatedAt = rotatedAt;
+      await this.writeVaultBytes(userId, nextBytes, false);
+      return { newPassword: nextPassword, rotatedAt };
+    });
   }
 
   async rotateUserWebDavToken(userId: string): Promise<{ token: string; rotatedAt: string }> {
@@ -997,25 +1046,39 @@ class VaultStore {
     const user = Array.from(this.users.values()).find(
       (u) => u.username.toLowerCase() === trimmed || u.email.toLowerCase() === trimmed
     );
-    if (!user || !user.active) return null;
+    if (!user || !user.active) {
+      // Equalize response timing to prevent timing-based user enumeration
+      verifyDummySecret(password);
+      return null;
+    }
 
     // If ADMIN_PASSWORD env var is configured, it takes precedence for admin account
     const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
     if (envAdminPassword && user.role === 'admin') {
       const a = Buffer.from(password, 'utf8');
       const b = Buffer.from(envAdminPassword, 'utf8');
-      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-        return user;
+      const matched = a.length === b.length && crypto.timingSafeEqual(a, b);
+      if (!matched) {
+        verifyDummySecret(password);
+        return null;
       }
-      return null;
+      return user;
     }
 
-    if (!user.passwordHash) return null;
+    if (!user.passwordHash) {
+      verifyDummySecret(password);
+      return null;
+    }
     if (!verifySecret(password, user.passwordHash)) return null;
     return user;
   }
 
-  async changeOwnPassword(userId: string, currentPassword: string, newPassword: string): Promise<void> {
+  async changeOwnPassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string,
+    keepSessionToken?: string
+  ): Promise<void> {
     const user = this.users.get(userId);
     if (!user || !user.active) {
       throw new Error('Benutzerkonto nicht gefunden oder gesperrt');
@@ -1032,12 +1095,24 @@ class VaultStore {
     assertLoginPasswordPolicy(newPassword);
     user.passwordHash = hashSecret(newPassword);
     await this.getDb().upsertUser(user);
+
+    // Revoke all other active sessions for this user after password change
+    const keepHash = keepSessionToken ? hashSessionToken(keepSessionToken) : null;
+    for (const [tokenHash, sess] of this.sessions.entries()) {
+      if (sess.userId === userId && tokenHash !== keepHash) {
+        this.sessions.delete(tokenHash);
+        await this.getDb().deleteSessionByHash(tokenHash).catch(() => undefined);
+      }
+    }
   }
 
   verifyWebDavCredentials(username: string, secret: string): UserRecord | null {
     if (!this.vaultPolicy.webdavEnabled) return null;
     const user = this.findUserByUsername(username) || this.findUserByEmail(username);
-    if (!user || !user.active) return null;
+    if (!user || !user.active) {
+      verifyDummySecret(secret);
+      return null;
+    }
 
     if (verifySecret(secret, user.webdavTokenHash)) {
       return user;
@@ -1654,69 +1729,101 @@ class VaultStore {
   async authenticateOrProvisionSsoUser(claims: {
     subject: string;
     email: string;
+    emailVerified?: boolean;
     displayName: string;
     preferredUsername?: string;
     groups: string[];
   }): Promise<{ user: UserRecord; provisioned: boolean }> {
     const email = claims.email.trim().toLowerCase();
-    const mappedGroupIds = Array.from(this.groups.values())
-      .filter(
-        (g) =>
-          g.ssoGroupClaimValue &&
-          claims.groups.some((cg) => cg.toLowerCase() === g.ssoGroupClaimValue.toLowerCase())
-      )
-      .map((g) => g.id);
+    const lockKey = email || claims.subject;
 
-    const isAdminByClaim =
-      Boolean(this.ssoConfig.adminGroupValue) &&
-      claims.groups.some((cg) => cg.toLowerCase() === this.ssoConfig.adminGroupValue.toLowerCase());
+    return this.withSsoProvisionLock(lockKey, async () => {
+      const mappedGroupIds = Array.from(this.groups.values())
+        .filter(
+          (g) =>
+            g.ssoGroupClaimValue &&
+            claims.groups.some((cg) => cg.toLowerCase() === g.ssoGroupClaimValue.toLowerCase())
+        )
+        .map((g) => g.id);
 
-    let user =
-      Array.from(this.users.values()).find((u) => u.ssoSubject && u.ssoSubject === claims.subject) ||
-      (email ? this.findUserByEmail(email) : undefined);
+      const isAdminByClaim =
+        Boolean(this.ssoConfig.adminGroupValue) &&
+        claims.groups.some((cg) => cg.toLowerCase() === this.ssoConfig.adminGroupValue.toLowerCase());
 
-    if (user) {
-      if (!user.active) {
-        throw new Error('Dieses Benutzerkonto ist gesperrt');
+      // 1. Primary lookup by immutable OIDC issuer|sub binding
+      let user = Array.from(this.users.values()).find(
+        (u) => u.ssoSubject && u.ssoSubject === claims.subject
+      );
+
+      // 2. Fallback email-based lookup with strict Pre-Hijacking protection
+      if (!user && email) {
+        const emailMatch = this.findUserByEmail(email);
+        if (emailMatch) {
+          // Never allow a different OIDC subject to take over an already-bound SSO account
+          if (emailMatch.ssoSubject && emailMatch.ssoSubject !== claims.subject) {
+            throw new Error(
+              'Diese E-Mail-Adresse ist bereits mit einer anderen SSO-Identität verknüpft'
+            );
+          }
+          // Reject unverified email claims from auto-linking to any existing account
+          if (claims.emailVerified === false) {
+            throw new Error(
+              'Automatische Kontoverknüpfung abgelehnt: Die E-Mail-Adresse ist beim SSO-Anbieter nicht verifiziert'
+            );
+          }
+          // Existing local password accounts require an explicitly verified email from the IdP
+          if (emailMatch.authSource === 'local' && claims.emailVerified !== true) {
+            throw new Error(
+              'Für die Verknüpfung eines bestehenden lokalen Kontos mit SSO muss der Anbieter eine verifizierte E-Mail-Adresse (email_verified=true) bestätigen'
+            );
+          }
+          user = emailMatch;
+        }
       }
-      if (!user.ssoSubject && claims.subject) {
-        user.ssoSubject = claims.subject;
+
+      if (user) {
+        if (!user.active) {
+          throw new Error('Dieses Benutzerkonto ist gesperrt');
+        }
+        if (!user.ssoSubject && claims.subject) {
+          user.ssoSubject = claims.subject;
+        }
+        const nextGroups = Array.from(new Set([...user.groupIds, ...mappedGroupIds]));
+        user.groupIds = nextGroups;
+        user.displayName = claims.displayName.trim() || user.displayName;
+        if (isAdminByClaim) user.role = 'admin';
+        await this.getDb().upsertUser(user);
+        return { user, provisioned: false };
       }
-      const nextGroups = Array.from(new Set([...user.groupIds, ...mappedGroupIds]));
-      user.groupIds = nextGroups;
-      user.displayName = claims.displayName.trim() || user.displayName;
-      if (isAdminByClaim) user.role = 'admin';
-      await this.getDb().upsertUser(user);
-      return { user, provisioned: false };
-    }
 
-    if (!this.ssoConfig.autoProvisionUsers) {
-      throw new Error('Benutzer nicht gefunden und automatische SSO-Bereitstellung ist deaktiviert');
-    }
+      if (!this.ssoConfig.autoProvisionUsers) {
+        throw new Error('Benutzer nicht gefunden und automatische SSO-Bereitstellung ist deaktiviert');
+      }
 
-    let baseUsername = this.normalizeUsername(claims.preferredUsername || email.split('@')[0] || 'sso-user');
-    if (!this.validateUsername(baseUsername)) {
-      baseUsername = `sso_${crypto.randomBytes(4).toString('hex')}`;
-    }
-    let candidate = baseUsername;
-    let suffix = 1;
-    while (this.findUserByUsername(candidate)) {
-      candidate = `${baseUsername}.${suffix++}`;
-    }
+      let baseUsername = this.normalizeUsername(claims.preferredUsername || email.split('@')[0] || 'sso-user');
+      if (!this.validateUsername(baseUsername)) {
+        baseUsername = `sso_${crypto.randomBytes(4).toString('hex')}`;
+      }
+      let candidate = baseUsername;
+      let suffix = 1;
+      while (this.findUserByUsername(candidate)) {
+        candidate = `${baseUsername}.${suffix++}`;
+      }
 
-    user = await this.createUser({
-      username: candidate,
-      email,
-      displayName: claims.displayName.trim() || candidate,
-      role: isAdminByClaim ? 'admin' : 'member',
-      authSource: 'oidc',
-      ssoSubject: claims.subject,
-      password: null,
-      groupIds: mappedGroupIds,
-      seedEntries: [],
+      user = await this.createUser({
+        username: candidate,
+        email,
+        displayName: claims.displayName.trim() || candidate,
+        role: isAdminByClaim ? 'admin' : 'member',
+        authSource: 'oidc',
+        ssoSubject: claims.subject,
+        password: null,
+        groupIds: mappedGroupIds,
+        seedEntries: [],
+      });
+
+      return { user, provisioned: true };
     });
-
-    return { user, provisioned: true };
   }
 
   // WebDAV Class 2 Lock management

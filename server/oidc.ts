@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import { assertSafeResolvedUrl, isBlockedHostname } from './security.ts';
 import type { SsoConfig } from './types.ts';
 
 export interface OidcDiscoveryDocument {
@@ -50,6 +51,7 @@ export interface VerifiedOidcIdentity {
   sub: string;
   subject: string;
   email: string;
+  emailVerified?: boolean;
   displayName: string;
   preferredUsername?: string;
   groups: string[];
@@ -85,25 +87,7 @@ export function isSafeOidcUrl(raw: string, allowEmpty = false): boolean {
       return false;
     }
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    // Always block cloud metadata endpoints
-    if (
-      host === '169.254.169.254' ||
-      host.startsWith('169.254.') ||
-      host === 'metadata.google.internal' ||
-      host === 'metadata.goog' ||
-      host === 'fd00:ec2::254'
-    ) {
-      return false;
-    }
-    // Block loopback unless explicitly enabled for local development/testing
-    if (
-      !insecureAllowed &&
-      (host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host.startsWith('127.') ||
-        host === '0.0.0.0' ||
-        host === '::1')
-    ) {
+    if (isBlockedHostname(host, { allowLoopback: insecureAllowed })) {
       return false;
     }
     return true;
@@ -178,6 +162,7 @@ export async function discoverOidcProvider(
   }
 
   const discoveryUrl = buildDiscoveryUrl(normalized);
+  await assertSafeResolvedUrl(discoveryUrl, { allowLoopback: allowInsecureOidc() });
   let res: globalThis.Response;
   try {
     res = await fetch(discoveryUrl, {
@@ -273,6 +258,7 @@ async function fetchJwks(jwksUri: string, forceRefresh = false): Promise<JwkKey[
     }
   }
 
+  await assertSafeResolvedUrl(jwksUri, { allowLoopback: allowInsecureOidc() });
   let res: globalThis.Response;
   try {
     res = await fetch(jwksUri, {
@@ -765,6 +751,7 @@ export async function completeOidcCallback(params: {
     }
   }
 
+  await assertSafeResolvedUrl(pending.discovery.token_endpoint, { allowLoopback: allowInsecureOidc() });
   let tokenRes: globalThis.Response;
   try {
     tokenRes = await fetch(pending.discovery.token_endpoint, {
@@ -811,6 +798,7 @@ export async function completeOidcCallback(params: {
   const accessToken = typeof tokenBody.access_token === 'string' ? tokenBody.access_token.trim() : '';
   if (pending.discovery.userinfo_endpoint && accessToken) {
     try {
+      await assertSafeResolvedUrl(pending.discovery.userinfo_endpoint, { allowLoopback: allowInsecureOidc() });
       const uiRes = await fetch(pending.discovery.userinfo_endpoint, {
         method: 'GET',
         headers: {
@@ -873,11 +861,19 @@ export async function completeOidcCallback(params: {
   const groupsFromUi = extractGroupsFromClaims(userInfoClaims, params.config.groupClaim);
   const groups = Array.from(new Set([...groupsFromId, ...groupsFromUi]));
 
+  const emailVerified =
+    typeof idClaims.email_verified === 'boolean'
+      ? idClaims.email_verified
+      : typeof userInfoClaims.email_verified === 'boolean'
+        ? userInfoClaims.email_verified
+        : undefined;
+
   return {
     issuer: pending.discovery.issuer,
     sub,
     subject: `${normalizeIssuerCompare(pending.discovery.issuer)}|${sub}`,
     email,
+    emailVerified,
     displayName,
     preferredUsername,
     groups,

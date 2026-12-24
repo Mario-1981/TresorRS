@@ -1,7 +1,13 @@
 import express, { type Request, type Response } from 'express';
 import { validateKdbx4Magic } from './kdbx.ts';
+import { getClientIp, SlidingWindowRateLimiter } from './security.ts';
 import { store } from './store.ts';
 import type { UserRecord } from './types.ts';
+
+const webdavAuthFailLimiter = new SlidingWindowRateLimiter({
+  maxHits: 20,
+  windowMs: 15 * 60 * 1000,
+});
 
 function xmlEscape(value: string): string {
   return value
@@ -48,7 +54,15 @@ function isAllowedStagingFilename(filename: string): boolean {
 function parseRequestPath(req: Request): { username: string; filename: string } | null {
   const rawPath = req.path.replace(/^\/+|\/+$/g, '');
   if (!rawPath) return null;
-  const segments = rawPath.split('/').map((s) => decodeURIComponent(s));
+  let segments: string[];
+  try {
+    segments = rawPath.split('/').map((s) => decodeURIComponent(s));
+  } catch {
+    return null;
+  }
+  if (segments.some((s) => !s || s === '.' || s === '..' || s.includes('/') || s.includes('\\') || s.includes('\0'))) {
+    return null;
+  }
   if (segments.length === 1) {
     return { username: segments[0], filename: '' };
   }
@@ -189,11 +203,21 @@ export function createWebDavRouter(): express.Router {
       return;
     }
 
+    const rateKey = `${getClientIp(req)}|${creds.username.trim().toLowerCase()}`;
+    const rateState = webdavAuthFailLimiter.check(rateKey);
+    if (!rateState.allowed) {
+      res.setHeader('Retry-After', String(rateState.retryAfterSeconds));
+      res.status(429).send('Zu viele fehlgeschlagene WebDAV-Anmeldeversuche. Bitte später erneut versuchen.');
+      return;
+    }
+
     const user = store.verifyWebDavCredentials(creds.username, creds.password);
     if (!user) {
+      webdavAuthFailLimiter.record(rateKey);
       sendUnauthorized(res);
       return;
     }
+    webdavAuthFailLimiter.reset(rateKey);
 
     // Strict per-user isolation: authenticated user may only access their own /webdav/:username/* namespace
     if (user.username.toLowerCase() !== parsed.username.toLowerCase()) {
@@ -250,21 +274,28 @@ export function createWebDavRouter(): express.Router {
         const bytes = new Uint8Array(bodyBuf.buffer, bodyBuf.byteOffset, bodyBuf.byteLength);
 
         if (isVaultFilename(filename)) {
-          const ifMatch = req.headers['if-match'];
-          if (ifMatch && typeof ifMatch === 'string' && ifMatch !== '*') {
-            const cleanTag = ifMatch.replace(/"/g, '').trim();
-            if (cleanTag && cleanTag !== user.vaultEtag) {
-              res.status(412).send('Precondition Failed: ETag stimmt nicht überein (Konflikt)');
-              return;
-            }
-          }
           if (!validateKdbx4Magic(bytes)) {
             res.status(400).send('Ungültige KDBX4-Signatur: Upload abgelehnt');
             return;
           }
-          const meta = await store.writeVaultBytes(user.id, bytes, true);
-          res.setHeader('ETag', `"${meta.etag}"`);
-          res.setHeader('Last-Modified', new Date(meta.updatedAt).toUTCString());
+          const result = await store.withUserVaultLock(user.id, async () => {
+            const latestUser = store.getUserById(user.id) || user;
+            const ifMatch = req.headers['if-match'];
+            if (ifMatch && typeof ifMatch === 'string' && ifMatch !== '*') {
+              const cleanTag = ifMatch.replace(/"/g, '').trim();
+              if (cleanTag && cleanTag !== latestUser.vaultEtag) {
+                return { conflict: true as const };
+              }
+            }
+            const meta = await store.writeVaultBytes(user.id, bytes, true);
+            return { conflict: false as const, meta };
+          });
+          if (result.conflict) {
+            res.status(412).send('Precondition Failed: ETag stimmt nicht überein (Konflikt)');
+            return;
+          }
+          res.setHeader('ETag', `"${result.meta.etag}"`);
+          res.setHeader('Last-Modified', new Date(result.meta.updatedAt).toUTCString());
           res.status(204).end();
           return;
         }
@@ -292,24 +323,40 @@ export function createWebDavRouter(): express.Router {
         } catch {
           // relative path
         }
+        let decodedDest: string;
+        try {
+          decodedDest = decodeURIComponent(destPath);
+        } catch {
+          res.status(400).send('Ungültiger MOVE-Zielpfad');
+          return;
+        }
         const expectedDest = `/webdav/${user.username}/vault.kdbx`.toLowerCase();
-        if (decodeURIComponent(destPath).toLowerCase() !== expectedDest) {
+        if (decodedDest.toLowerCase() !== expectedDest) {
           res.status(403).send('MOVE ist nur auf die eigene vault.kdbx erlaubt');
           return;
         }
 
-        const stagedBuf = await store.readStagingFile(user.id, filename);
-        if (!stagedBuf) {
+        const moveResult = await store.withUserVaultLock(user.id, async () => {
+          const stagedBuf = await store.readStagingFile(user.id, filename);
+          if (!stagedBuf) {
+            return { status: 404 as const };
+          }
+          if (!validateKdbx4Magic(stagedBuf)) {
+            return { status: 400 as const };
+          }
+          const meta = await store.writeVaultBytes(user.id, stagedBuf, true);
+          await store.deleteStagingFile(user.id, filename).catch(() => undefined);
+          return { status: 204 as const, meta };
+        });
+        if (moveResult.status === 404) {
           res.status(404).send('Staging-Datei nicht gefunden');
           return;
         }
-        if (!validateKdbx4Magic(stagedBuf)) {
+        if (moveResult.status === 400) {
           res.status(400).send('Ungültige KDBX4-Signatur in Staging-Datei');
           return;
         }
-        const meta = await store.writeVaultBytes(user.id, stagedBuf, true);
-        await store.deleteStagingFile(user.id, filename).catch(() => undefined);
-        res.setHeader('ETag', `"${meta.etag}"`);
+        res.setHeader('ETag', `"${moveResult.meta.etag}"`);
         res.status(204).end();
         return;
       }

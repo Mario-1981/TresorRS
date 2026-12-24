@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { computeEtag, decryptS3Blob, deriveObfuscatedS3Key, encryptS3Blob } from './crypto.ts';
+import { assertSafeResolvedUrl, isBlockedHostname } from './security.ts';
 import type {
   S3ConfigInput,
   StorageBackendType,
@@ -70,38 +71,16 @@ export function normalizeS3Prefix(raw?: string): string {
   return `${trimmed}/`;
 }
 
-export function isBlockedRemoteStorageHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  // Always block cloud metadata endpoints (AWS/GCP/Azure IMDS)
-  if (
-    h === '169.254.169.254' ||
-    h.startsWith('169.254.') ||
-    h === 'metadata.google.internal' ||
-    h === 'metadata.goog' ||
-    h === 'fd00:ec2::254'
-  ) {
-    return true;
-  }
-
-  // Block loopback unless explicitly permitted for local integration tests / dev
-  const allowLoopback =
+function allowRemoteStorageLoopback(): boolean {
+  return (
     process.env.STORAGE_ALLOW_LOOPBACK === 'true' ||
     process.env.S3_ALLOW_LOOPBACK === 'true' ||
-    process.env.WEBDAV_STORAGE_ALLOW_LOOPBACK === 'true';
-  if (!allowLoopback) {
-    if (
-      h === 'localhost' ||
-      h.endsWith('.localhost') ||
-      h === '127.0.0.1' ||
-      h.startsWith('127.') ||
-      h === '0.0.0.0' ||
-      h === '::1' ||
-      h === '::'
-    ) {
-      return true;
-    }
-  }
-  return false;
+    process.env.WEBDAV_STORAGE_ALLOW_LOOPBACK === 'true'
+  );
+}
+
+export function isBlockedRemoteStorageHost(hostname: string): boolean {
+  return isBlockedHostname(hostname, { allowLoopback: allowRemoteStorageLoopback() });
 }
 
 export const isBlockedS3Host = isBlockedRemoteStorageHost;
@@ -637,6 +616,7 @@ export class S3VaultStorageAdapter implements VaultStorageAdapter {
       requestHeaders['Content-Type'] = options.contentType;
     }
 
+    await assertSafeResolvedUrl(url.toString(), { allowLoopback: allowRemoteStorageLoopback() });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), S3_TIMEOUT_MS);
     try {
@@ -950,6 +930,7 @@ export class WebDavVaultStorageAdapter implements VaultStorageAdapter {
       headers.Depth = options.depth;
     }
 
+    await assertSafeResolvedUrl(url.toString(), { allowLoopback: allowRemoteStorageLoopback() });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), S3_TIMEOUT_MS);
     try {

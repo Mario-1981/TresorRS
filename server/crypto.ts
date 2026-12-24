@@ -37,6 +37,16 @@ export function verifySecret(secret: string, storedHash: string | null): boolean
   return crypto.timingSafeEqual(actual, expected);
 }
 
+const DUMMY_SCRYPT_HASH = hashSecret(crypto.randomBytes(24).toString('hex'));
+
+/**
+ * Performs an equivalent scrypt verification against a dummy hash so non-existent
+ * or inactive usernames exhibit the same response latency as existing accounts.
+ */
+export function verifyDummySecret(secret: string): void {
+  verifySecret(secret || 'dummy-password', DUMMY_SCRYPT_HASH);
+}
+
 export function encryptSecret(plaintext: string): string {
   const key = getEncryptionKey();
   const iv = crypto.randomBytes(12);

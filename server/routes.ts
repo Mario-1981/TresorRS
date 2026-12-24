@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { hasPersistentEncryptionKey } from './crypto.ts';
 import {
@@ -56,6 +57,7 @@ import {
   SUPPORTED_JWT_ALGS,
 } from './oidc.ts';
 import { evaluateLoginPasswordPolicy } from './passwordPolicy.ts';
+import { getClientIp, getSafePublicBaseUrl, SlidingWindowRateLimiter } from './security.ts';
 import { store } from './store.ts';
 import {
   normalizeShareFieldOptions,
@@ -78,10 +80,28 @@ import {
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB max per attachment
 const SESSION_COOKIE_NAME = 'tresor_session';
 
+// Credential-stuffing & brute-force rate limiters
+const loginIpLimiter = new SlidingWindowRateLimiter({ maxHits: 30, windowMs: 15 * 60 * 1000 });
+const loginAccountFailLimiter = new SlidingWindowRateLimiter({ maxHits: 10, windowMs: 15 * 60 * 1000 });
+const authActionIpLimiter = new SlidingWindowRateLimiter({ maxHits: 25, windowMs: 15 * 60 * 1000 });
+
 interface AuthedRequest extends Request {
   authUser?: UserRecord;
   authToken?: string;
   authSessionExpiresAt?: number;
+}
+
+function withLockedVault(
+  handler: (req: AuthedRequest, res: Response) => Promise<void>
+): (req: AuthedRequest, res: Response, next: NextFunction) => void {
+  return (req, res, next) => {
+    const userId = req.authUser?.id;
+    if (!userId) {
+      res.status(401).json({ error: 'Nicht angemeldet' });
+      return;
+    }
+    store.withUserVaultLock(userId, () => handler(req, res)).catch(next);
+  };
 }
 
 function getBearerToken(req: Request): string | null {
@@ -230,13 +250,7 @@ function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): vo
 }
 
 function getPublicBaseUrl(req: Request): string {
-  const envUrl = process.env.APP_URL?.trim();
-  if (envUrl && (envUrl.startsWith('https://') || envUrl.startsWith('http://')) && !envUrl.includes('MY_APP_URL')) {
-    return envUrl.replace(/\/+$/, '');
-  }
-  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http';
-  const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
-  return `${proto}://${host}`;
+  return getSafePublicBaseUrl(req);
 }
 
 function escapeHtml(raw: string): string {
@@ -257,7 +271,10 @@ function safeJsonForInlineScript(value: unknown): string {
     .replace(/\u2029/g, '\\u2029');
 }
 
-function renderOidcCallbackHtml(params: { ok: true; exchangeCode: string } | { ok: false; error: string }): string {
+function renderOidcCallbackHtml(
+  params: { ok: true; exchangeCode: string } | { ok: false; error: string },
+  nonce: string
+): string {
   const payload = params.ok
     ? { type: 'TRESOR_OIDC_SUCCESS', code: params.exchangeCode }
     : { type: 'TRESOR_OIDC_ERROR', error: params.error };
@@ -275,7 +292,7 @@ function renderOidcCallbackHtml(params: { ok: true; exchangeCode: string } | { o
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>TresorRS — ${escapeHtml(heading)}</title>
-  <style>
+  <style nonce="${escapeHtml(nonce)}">
     body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
     .card { max-width: 420px; width: 100%; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 24px; }
     h1 { font-size: 16px; margin: 0 0 8px 0; }
@@ -290,7 +307,7 @@ function renderOidcCallbackHtml(params: { ok: true; exchangeCode: string } | { o
     <p>${escapeHtml(bodyText)}</p>
     <a href="${escapeHtml(fallbackHref)}">Weiter zu TresorRS</a>
   </div>
-  <script>
+  <script nonce="${escapeHtml(nonce)}">
     (function () {
       var msg = ${safeJsonForInlineScript(payload)};
       var fallbackUrl = ${safeJsonForInlineScript(fallbackHref)};
@@ -440,6 +457,12 @@ export function createApiRouter(): express.Router {
 
   router.post('/auth/bootstrap', async (req: Request, res: Response) => {
     try {
+      const ipLimit = authActionIpLimiter.record(`bootstrap:${getClientIp(req)}`);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(ipLimit.retryAfterSeconds));
+        res.status(429).json({ error: 'Zu viele Anfragen. Bitte später erneut versuchen.' });
+        return;
+      }
       if (!store.needsBootstrap()) {
         res.status(409).json({ error: 'Administrator-Konto wurde bereits eingerichtet' });
         return;
@@ -489,16 +512,40 @@ export function createApiRouter(): express.Router {
       res.status(409).json({ error: 'Bitte zuerst das Administrator-Konto einrichten' });
       return;
     }
+    const clientIp = getClientIp(req);
+    const ipLimit = loginIpLimiter.record(clientIp);
+    if (!ipLimit.allowed) {
+      res.setHeader('Retry-After', String(ipLimit.retryAfterSeconds));
+      res.status(429).json({
+        error: 'Zu viele Anmeldeversuche. Bitte warten Sie einige Minuten und versuchen Sie es erneut.',
+      });
+      return;
+    }
+
     const { identifier, password } = req.body ?? {};
     if (typeof identifier !== 'string' || typeof password !== 'string' || !identifier.trim() || !password) {
       res.status(400).json({ error: 'Benutzername und Passwort erforderlich' });
       return;
     }
+
+    const accountKey = `${clientIp}|${identifier.trim().toLowerCase()}`;
+    const accountLimit = loginAccountFailLimiter.check(accountKey);
+    if (!accountLimit.allowed) {
+      res.setHeader('Retry-After', String(accountLimit.retryAfterSeconds));
+      res.status(429).json({
+        error: 'Zu viele fehlgeschlagene Anmeldeversuche. Bitte warten Sie einige Minuten.',
+      });
+      return;
+    }
+
     const user = store.verifyLocalLogin(identifier, password);
     if (!user) {
+      loginAccountFailLimiter.record(accountKey);
       res.status(401).json({ error: 'Anmeldedaten ungültig oder Konto gesperrt' });
       return;
     }
+    loginAccountFailLimiter.reset(accountKey);
+
     const session = await store.createSession(user.id, 'local');
     const policyEval = evaluateLoginPasswordPolicy(password);
     setSessionCookie(req, res, session.token, session.expiresAt);
@@ -512,12 +559,18 @@ export function createApiRouter(): express.Router {
 
   router.post('/auth/change-password', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
+      const ipLimit = authActionIpLimiter.record(`chpwd:${getClientIp(req)}:${req.authUser!.id}`);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(ipLimit.retryAfterSeconds));
+        res.status(429).json({ error: 'Zu viele Passwortänderungsversuche. Bitte später erneut versuchen.' });
+        return;
+      }
       const { currentPassword, newPassword } = req.body ?? {};
       if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
         res.status(400).json({ error: 'Aktuelles und neues Passwort sind erforderlich' });
         return;
       }
-      await store.changeOwnPassword(req.authUser!.id, currentPassword, newPassword);
+      await store.changeOwnPassword(req.authUser!.id, currentPassword, newPassword, req.authToken);
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true });
     } catch (err) {
@@ -558,6 +611,12 @@ export function createApiRouter(): express.Router {
   // --- OpenID Connect (OIDC / OAuth 2.0 + PKCE S256 + JWKS) ---
   router.get('/sso/oidc/start', async (req: Request, res: Response) => {
     try {
+      const ipLimit = authActionIpLimiter.record(`oidc-start:${getClientIp(req)}`);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(ipLimit.retryAfterSeconds));
+        res.status(429).json({ error: 'Zu viele SSO-Anfragen. Bitte später erneut versuchen.' });
+        return;
+      }
       if (store.needsBootstrap()) {
         res.status(409).json({ error: 'Bitte zuerst das Administrator-Konto einrichten' });
         return;
@@ -577,6 +636,12 @@ export function createApiRouter(): express.Router {
 
   router.get('/sso/oidc/login', async (req: Request, res: Response) => {
     try {
+      const ipLimit = authActionIpLimiter.record(`oidc-login:${getClientIp(req)}`);
+      if (!ipLimit.allowed) {
+        res.setHeader('Retry-After', String(ipLimit.retryAfterSeconds));
+        res.status(429).send('Zu viele SSO-Anfragen. Bitte später erneut versuchen.');
+        return;
+      }
       if (store.needsBootstrap()) {
         res.redirect(302, '/?sso_error=' + encodeURIComponent('Bitte zuerst das Administrator-Konto einrichten'));
         return;
@@ -594,13 +659,19 @@ export function createApiRouter(): express.Router {
   });
 
   router.get(['/sso/oidc/callback', '/sso/oidc/callback/'], async (req: Request, res: Response) => {
+    const cspNonce = crypto.randomBytes(16).toString('base64');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader(
+      'Content-Security-Policy',
+      `default-src 'none'; script-src 'nonce-${cspNonce}'; style-src 'nonce-${cspNonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+    );
 
     try {
       if (store.needsBootstrap()) {
-        res.status(409).send(renderOidcCallbackHtml({ ok: false, error: 'TresorRS ist noch nicht eingerichtet.' }));
+        res.status(409).send(renderOidcCallbackHtml({ ok: false, error: 'TresorRS ist noch nicht eingerichtet.' }, cspNonce));
         return;
       }
 
@@ -608,7 +679,7 @@ export function createApiRouter(): express.Router {
       if (providerError) {
         const desc = typeof req.query.error_description === 'string' ? req.query.error_description.trim() : '';
         const msg = desc ? `${providerError}: ${desc}` : providerError;
-        res.status(400).send(renderOidcCallbackHtml({ ok: false, error: `SSO-Anbieter meldete Fehler (${msg})` }));
+        res.status(400).send(renderOidcCallbackHtml({ ok: false, error: `SSO-Anbieter meldete Fehler (${msg})` }, cspNonce));
         return;
       }
 
@@ -617,13 +688,13 @@ export function createApiRouter(): express.Router {
       if (!code || !state) {
         res
           .status(400)
-          .send(renderOidcCallbackHtml({ ok: false, error: 'Fehlende OIDC-Antwortparameter (code oder state).' }));
+          .send(renderOidcCallbackHtml({ ok: false, error: 'Fehlende OIDC-Antwortparameter (code oder state).' }, cspNonce));
         return;
       }
 
       const sso = store.getSsoConfig();
       if (!sso.enabled) {
-        res.status(403).send(renderOidcCallbackHtml({ ok: false, error: 'Single Sign-On ist deaktiviert.' }));
+        res.status(403).send(renderOidcCallbackHtml({ ok: false, error: 'Single Sign-On ist deaktiviert.' }, cspNonce));
         return;
       }
 
@@ -637,6 +708,7 @@ export function createApiRouter(): express.Router {
       const { user, provisioned } = await store.authenticateOrProvisionSsoUser({
         subject: identity.subject,
         email: identity.email,
+        emailVerified: identity.emailVerified,
         displayName: identity.displayName,
         preferredUsername: identity.preferredUsername,
         groups: identity.groups,
@@ -646,15 +718,21 @@ export function createApiRouter(): express.Router {
       setSessionCookie(req, res, session.token, session.expiresAt);
       const exchangeCode = createSsoExchangeCode(session.token, user.id, provisioned);
 
-      res.status(200).send(renderOidcCallbackHtml({ ok: true, exchangeCode }));
+      res.status(200).send(renderOidcCallbackHtml({ ok: true, exchangeCode }, cspNonce));
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'SSO-Anmeldung fehlgeschlagen';
-      res.status(400).send(renderOidcCallbackHtml({ ok: false, error: msg }));
+      res.status(400).send(renderOidcCallbackHtml({ ok: false, error: msg }, cspNonce));
     }
   });
 
   router.post('/sso/oidc/exchange', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const ipLimit = authActionIpLimiter.record(`oidc-exchange:${getClientIp(req)}`);
+    if (!ipLimit.allowed) {
+      res.setHeader('Retry-After', String(ipLimit.retryAfterSeconds));
+      res.status(429).json({ error: 'Zu viele SSO-Anfragen. Bitte später erneut versuchen.' });
+      return;
+    }
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
     if (!code) {
       res.status(400).json({ error: 'Austausch-Code fehlt' });
@@ -776,7 +854,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/vault/entries', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.post('/vault/entries', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const body = req.body ?? {};
@@ -816,9 +894,9 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Eintrag konnte nicht erstellt werden' });
     }
-  });
+  }));
 
-  router.put('/vault/entries/:entryId', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.put('/vault/entries/:entryId', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const entryId = String(req.params.entryId || '');
@@ -863,9 +941,9 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Eintrag konnte nicht aktualisiert werden' });
     }
-  });
+  }));
 
-  router.delete('/vault/entries/:entryId', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.delete('/vault/entries/:entryId', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const entryId = String(req.params.entryId || '');
@@ -890,13 +968,13 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Eintrag konnte nicht gelöscht werden' });
     }
-  });
+  }));
 
   // --- KDBX4 Entry History (KeePassXC-kompatibler Änderungsverlauf) ---
   router.post(
     '/vault/entries/:entryId/history/:historyIndex/restore',
     requireAuth,
-    async (req: AuthedRequest, res: Response) => {
+    withLockedVault(async (req: AuthedRequest, res: Response) => {
       try {
         const user = req.authUser!;
         const entryId = String(req.params.entryId || '');
@@ -925,13 +1003,13 @@ export function createApiRouter(): express.Router {
           error: err instanceof Error ? err.message : 'Version konnte nicht wiederhergestellt werden',
         });
       }
-    }
+    })
   );
 
   router.delete(
     '/vault/entries/:entryId/history/:historyIndex',
     requireAuth,
-    async (req: AuthedRequest, res: Response) => {
+    withLockedVault(async (req: AuthedRequest, res: Response) => {
       try {
         const user = req.authUser!;
         const entryId = String(req.params.entryId || '');
@@ -960,13 +1038,13 @@ export function createApiRouter(): express.Router {
           error: err instanceof Error ? err.message : 'Verlaufsversion konnte nicht gelöscht werden',
         });
       }
-    }
+    })
   );
 
   router.delete(
     '/vault/entries/:entryId/history',
     requireAuth,
-    async (req: AuthedRequest, res: Response) => {
+    withLockedVault(async (req: AuthedRequest, res: Response) => {
       try {
         const user = req.authUser!;
         const entryId = String(req.params.entryId || '');
@@ -989,14 +1067,14 @@ export function createApiRouter(): express.Router {
           error: err instanceof Error ? err.message : 'Verlauf konnte nicht geleert werden',
         });
       }
-    }
+    })
   );
 
   // --- KDBX4 Recycle Bin (Papierkorb) ---
   router.post(
     '/vault/recycle-bin/entries/:entryId/restore',
     requireAuth,
-    async (req: AuthedRequest, res: Response) => {
+    withLockedVault(async (req: AuthedRequest, res: Response) => {
       try {
         const user = req.authUser!;
         const entryId = String(req.params.entryId || '');
@@ -1021,13 +1099,13 @@ export function createApiRouter(): express.Router {
           error: err instanceof Error ? err.message : 'Eintrag konnte nicht wiederhergestellt werden',
         });
       }
-    }
+    })
   );
 
   router.post(
     '/vault/recycle-bin/folders/:folderId/restore',
     requireAuth,
-    async (req: AuthedRequest, res: Response) => {
+    withLockedVault(async (req: AuthedRequest, res: Response) => {
       try {
         const user = req.authUser!;
         const folderId = String(req.params.folderId || '');
@@ -1050,13 +1128,13 @@ export function createApiRouter(): express.Router {
           error: err instanceof Error ? err.message : 'Ordner konnte nicht wiederhergestellt werden',
         });
       }
-    }
+    })
   );
 
   router.delete(
     '/vault/recycle-bin/folders/:folderId',
     requireAuth,
-    async (req: AuthedRequest, res: Response) => {
+    withLockedVault(async (req: AuthedRequest, res: Response) => {
       try {
         const user = req.authUser!;
         const folderId = String(req.params.folderId || '');
@@ -1079,10 +1157,10 @@ export function createApiRouter(): express.Router {
           error: err instanceof Error ? err.message : 'Ordner konnte nicht endgültig gelöscht werden',
         });
       }
-    }
+    })
   );
 
-  router.delete('/vault/recycle-bin', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.delete('/vault/recycle-bin', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const kdbxPassword = store.getUserKdbxPassword(user.id);
@@ -1103,10 +1181,10 @@ export function createApiRouter(): express.Router {
         error: err instanceof Error ? err.message : 'Papierkorb konnte nicht geleert werden',
       });
     }
-  });
+  }));
 
   // --- KDBX4 Entry Attachments (KeePassXC Binary Attachments) ---
-  router.post('/vault/entries/:entryId/attachments', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.post('/vault/entries/:entryId/attachments', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const entryId = String(req.params.entryId || '');
@@ -1137,7 +1215,7 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Anhang konnte nicht gespeichert werden' });
     }
-  });
+  }));
 
   router.get('/vault/entries/:entryId/attachments/:filename', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
@@ -1165,7 +1243,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.delete('/vault/entries/:entryId/attachments/:filename', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.delete('/vault/entries/:entryId/attachments/:filename', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const entryId = String(req.params.entryId || '');
@@ -1186,7 +1264,7 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Anhang konnte nicht gelöscht werden' });
     }
-  });
+  }));
 
   // --- KeePassXC Key Generators (SSH Ed25519 & WebAuthn Passkey P-256) ---
   router.post('/vault/generate-ssh-key', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -1218,7 +1296,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/vault/folders', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.post('/vault/folders', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const name = String(req.body?.name || '').trim();
@@ -1241,9 +1319,9 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Ordner konnte nicht erstellt werden' });
     }
-  });
+  }));
 
-  router.put('/vault/folders/:folderId', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.put('/vault/folders/:folderId', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const folderId = String(req.params.folderId || '');
@@ -1284,9 +1362,9 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Ordner konnte nicht aktualisiert werden' });
     }
-  });
+  }));
 
-  router.delete('/vault/folders/:folderId', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.delete('/vault/folders/:folderId', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const folderId = String(req.params.folderId || '');
@@ -1317,7 +1395,7 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Ordner konnte nicht gelöscht werden' });
     }
-  });
+  }));
 
   // --- Multi-Format & External KeePass (.kdbx) Import (available to every user) ---
   const VALID_IMPORT_HINTS = new Set<ImportFormatHint>([
@@ -1495,7 +1573,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/vault/import', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.post('/vault/import', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       res.setHeader('Cache-Control', 'no-store');
@@ -1595,7 +1673,7 @@ export function createApiRouter(): express.Router {
         error: err instanceof Error ? err.message : 'Import in den Tresor fehlgeschlagen',
       });
     }
-  });
+  }));
 
   // --- Auto-generated KDBX4 Password & WebDAV Credentials ---
   router.get('/vault/credentials', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -1985,7 +2063,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/shares/:shareId/revoke', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.post('/shares/:shareId/revoke', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const user = req.authUser!;
       const shareId = String(req.params.shareId || '');
@@ -2096,7 +2174,7 @@ export function createApiRouter(): express.Router {
       const msg = err instanceof Error ? err.message : 'Freigabe konnte nicht widerrufen werden';
       res.status(msg.includes('dürfen nur') ? 403 : 400).json({ error: msg });
     }
-  });
+  }));
 
   router.delete('/shares/:shareId', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
@@ -2110,7 +2188,7 @@ export function createApiRouter(): express.Router {
     }
   });
 
-  router.post('/shares/:shareId/import', requireAuth, async (req: AuthedRequest, res: Response) => {
+  router.post('/shares/:shareId/import', requireAuth, withLockedVault(async (req: AuthedRequest, res: Response) => {
     try {
       const recipient = req.authUser!;
       const shareId = String(req.params.shareId || '');
@@ -2182,7 +2260,7 @@ export function createApiRouter(): express.Router {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Import fehlgeschlagen' });
     }
-  });
+  }));
 
   router.get(
     '/shares/:shareId/entries/:entryId/attachments/:filename',

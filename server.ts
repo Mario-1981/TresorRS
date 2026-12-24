@@ -17,10 +17,51 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Security headers (iframe-compatible)
-  app.use((_req, res, next) => {
+  // Block sensitive dotfiles, VCS metadata (.git, .env, .hg, .svn), and production source maps
+  app.use((req, res, next) => {
+    const reqPath = (req.path || '').toLowerCase();
+    if (
+      /(?:^|\/)\.(?:git|env|hg|svn|htaccess|htpasswd|ds_store)(?:\/|$|\.)/.test(reqPath) ||
+      (IS_PROD && reqPath.endsWith('.map'))
+    ) {
+      res.status(404).send('Not Found');
+      return;
+    }
+    next();
+  });
+
+  // Security headers (strict CSP + Clickjacking protection in production; iframe-compatible in dev preview)
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+    if (IS_PROD) {
+      const frameAncestors = process.env.FRAME_ANCESTORS?.trim() || "'none'";
+      if (frameAncestors === "'none'") {
+        res.setHeader('X-Frame-Options', 'DENY');
+      } else if (frameAncestors === "'self'") {
+        res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+      }
+      res.setHeader(
+        'Content-Security-Policy',
+        [
+          "default-src 'self'",
+          "script-src 'self'",
+          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+          "font-src 'self' https://fonts.gstatic.com data:",
+          "img-src 'self' data: blob:",
+          "connect-src 'self'",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'self'",
+          `frame-ancestors ${frameAncestors}`,
+        ].join('; ')
+      );
+      const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim().toLowerCase();
+      if (proto === 'https' || req.secure) {
+        res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+      }
+    }
     next();
   });
 
@@ -44,7 +85,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { dotfiles: 'deny' }));
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
